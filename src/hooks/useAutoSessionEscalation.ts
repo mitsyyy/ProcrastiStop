@@ -26,7 +26,15 @@ export function useAutoSessionEscalation(ready: boolean): void {
   const permissionOnboardingCompleted = useSettingsStore((s) => s.permissionOnboardingCompleted);
   const runningRef = useRef(false);
 
-  const isOnHomeScreen = pathname === '/home' || pathname === '/(tabs)/home';
+  const isOnAllowedTab =
+    pathname === '/home' ||
+    pathname === '/(tabs)/home' ||
+    pathname === '/tasks' ||
+    pathname === '/(tabs)/tasks' ||
+    pathname === '/focus' ||
+    pathname === '/(tabs)/focus' ||
+    pathname === '/profile' ||
+    pathname === '/(tabs)/profile';
 
   useEffect(() => {
     if (!ready || !user || !onboardingCompleted) return;
@@ -39,8 +47,8 @@ export function useAutoSessionEscalation(ready: boolean): void {
         const activeSession = useFocusStore.getState().activeSession;
         await useTaskStore.getState().reconcileMissedTasks(activeSession);
 
-        // Step 2: Gate automatic session launches behind permissionOnboardingCompleted && isOnHomeScreen
-        if (!permissionOnboardingCompleted || !isOnHomeScreen) {
+        // Step 2: Gate automatic session launches behind permissionOnboardingCompleted & main tabs
+        if (!permissionOnboardingCompleted || !isOnAllowedTab) {
           return;
         }
 
@@ -102,5 +110,5 @@ export function useAutoSessionEscalation(ready: boolean): void {
       clearInterval(interval);
       appStateSub.remove();
     };
-  }, [ready, user, onboardingCompleted, permissionOnboardingCompleted, isOnHomeScreen]);
+  }, [ready, user, onboardingCompleted, permissionOnboardingCompleted, isOnAllowedTab]);
 }

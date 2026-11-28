@@ -45,8 +45,14 @@ export function useAppHydration() {
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'background') {
+        // Keep active focus timer running in the background and start the 5-minute away clock
+        void useFocusStore.getState().markAppBackgrounded();
+        return;
+      }
       if (nextState === 'active') {
         void hydrateFocus().then(() => {
+          void useFocusStore.getState().markAppForegrounded();
           void syncScheduledPreSessionAndNudgeNotifications(
             useTaskStore.getState().tasks,
             useSettingsStore.getState().preferences,
