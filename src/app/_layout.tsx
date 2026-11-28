@@ -22,19 +22,27 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { Toast } from '@/components/ui/Toast';
 import {
+  findTaskDueForAutoStart,
+  getLocalDateKey,
+  getTaskSessionDurationMinutes,
   isTaskClosedOrTerminal,
   isTaskPastDue,
 } from '@/features/tasks/antiProcrastinationScheduler';
 import { useAppHydration } from '@/hooks/useAppHydration';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import { useAutoSessionEscalation } from '@/hooks/useAutoSessionEscalation';
+import { readJsonItem, writeJsonItem } from '@/services/local/storage';
 import {
+  clearStaleLastNotificationResponse,
   configureNotificationHandler,
+  dismissDeliveredNotifications,
   ensureAndroidNotificationChannel,
 } from '@/services/notifications/notificationService';
 import { useFocusStore } from '@/store/focusStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useTaskStore } from '@/store/taskStore';
+
+const LAST_HANDLED_NOTIF_KEY = '@procrastistop/last_handled_notif_id';
 
 SplashScreen.preventAutoHideAsync();
 configureNotificationHandler();
@@ -65,15 +73,17 @@ export default function RootLayout() {
   const launchAutoStartAlarm = useCallback(async (taskId?: string) => {
     const settingsState = useSettingsStore.getState();
     const curPath = pathnameRef.current || '';
-    // Never interrupt permission onboarding or auth screens with an automatic session popup
     if (
       !settingsState.permissionOnboardingCompleted ||
       curPath.startsWith('/permissions') ||
       curPath.startsWith('/login') ||
-      curPath.startsWith('/register')
+      curPath.startsWith('/register') ||
+      curPath.startsWith('/focus/checkpoint')
     ) {
       return;
     }
+
+    await dismissDeliveredNotifications();
 
     const focusState = useFocusStore.getState();
     const hasLive =
@@ -81,33 +91,74 @@ export default function RootLayout() {
       focusState.activeSession?.status === 'paused';
 
     if (hasLive) {
-      router.push('/focus/active');
+      if (!curPath.startsWith('/focus/active')) {
+        router.replace('/focus/active');
+      }
       return;
     }
 
     await useTaskStore.getState().reconcileMissedTasks(focusState.activeSession);
     const tasks = useTaskStore.getState().tasks;
-    const nowMs = Date.now();
-    const matchedTask =
-      (taskId
-        ? tasks.find((t) => t.id === taskId && !isTaskClosedOrTerminal(t) && !isTaskPastDue(t, nowMs))
-        : undefined) ??
-      tasks.find((t) => !isTaskClosedOrTerminal(t) && !isTaskPastDue(t, nowMs)) ??
-      null;
+    const now = new Date();
+    const nowMs = now.getTime();
+    const prefs = settingsState.preferences;
 
-    // Past Due Date Cutoff: do not launch alarm for past-due / missed tasks
-    if (taskId && !matchedTask) {
+    if (taskId) {
+      const explicit = tasks.find((t) => t.id === taskId);
+      if (!explicit || isTaskClosedOrTerminal(explicit, nowMs) || isTaskPastDue(explicit, nowMs)) {
+        return;
+      }
+
+      // Version 9 Item #6: If a task was skipped (e.g. at 6:26 PM -> rescheduled to 7:26 PM),
+      // verify now >= nextScheduledStart before launching so reopening at 6:29 PM NEVER pops up!
+      if (explicit.rescheduledStartAt) {
+        const reschedMs = new Date(explicit.rescheduledStartAt).getTime();
+        const durMs = getTaskSessionDurationMinutes(explicit, prefs.focusDefaultMinutes) * 60_000;
+        if (Number.isNaN(reschedMs) || nowMs < reschedMs || nowMs >= reschedMs + durMs) {
+          return;
+        }
+      } else if (explicit.status === 'skipped' || explicit.status === 'missed') {
+        return;
+      }
+
+      await useTaskStore.getState().updateTask(explicit.id, {
+        lastAutoStartedDate: getLocalDateKey(now),
+        rescheduledStartAt: null,
+      });
+
+      router.push({
+        pathname: '/focus/checkpoint',
+        params: {
+          mode: 'gate',
+          alarm: '1',
+          taskId: explicit.id,
+          item: explicit.requiredCheckpointItem ?? 'book',
+        },
+      });
       return;
     }
 
-    // Launch Hands-Free AI Camera Checkpoint Gate FIRST — countdown starts only after verification
+    const dueTask = findTaskDueForAutoStart(
+      tasks,
+      focusState.activeSession,
+      prefs.defaultDailySessionStartTime,
+      now,
+      prefs.focusDefaultMinutes,
+    );
+    if (!dueTask) return;
+
+    await useTaskStore.getState().updateTask(dueTask.id, {
+      lastAutoStartedDate: getLocalDateKey(now),
+      rescheduledStartAt: null,
+    });
+
     router.push({
       pathname: '/focus/checkpoint',
       params: {
         mode: 'gate',
         alarm: '1',
-        item: matchedTask?.requiredCheckpointItem ?? 'book',
-        ...(matchedTask ? { taskId: matchedTask.id } : {}),
+        taskId: dueTask.id,
+        item: dueTask.requiredCheckpointItem ?? 'book',
       },
     });
   }, []);
@@ -130,14 +181,22 @@ export default function RootLayout() {
     document.head.appendChild(styleEl);
   }, []);
 
-  // Handle cold-start notification launch (app was killed or device woke from alarm)
+  // Handle cold-start notification launch without ever replaying already-skipped notifications
   useEffect(() => {
     if (!ready || Platform.OS === 'web') return;
-    void getLastNotificationResponseAsync().then((response) => {
+    void (async () => {
+      const response = await getLastNotificationResponseAsync();
       if (!response) return;
       const notifId = response.notification.request.identifier;
       if (handledColdStartIdRef.current === notifId) return;
+      const persistedHandledId = await readJsonItem<string>(LAST_HANDLED_NOTIF_KEY);
+      if (persistedHandledId === notifId) {
+        await clearStaleLastNotificationResponse();
+        return;
+      }
       handledColdStartIdRef.current = notifId;
+      await writeJsonItem(LAST_HANDLED_NOTIF_KEY, notifId);
+      await clearStaleLastNotificationResponse();
 
       const data = response.notification.request.content.data;
       const kind = typeof data?.kind === 'string' ? data.kind : undefined;
@@ -145,11 +204,11 @@ export default function RootLayout() {
       const targetRoute = typeof data?.route === 'string' ? data.route : undefined;
 
       if (kind === 'auto_start' || data?.fullScreenAlarm === true) {
-        void launchAutoStartAlarm(taskId);
+        await launchAutoStartAlarm(taskId);
       } else if (targetRoute && targetRoute.startsWith('/')) {
         router.push(targetRoute as never);
       }
-    });
+    })();
   }, [ready, launchAutoStartAlarm]);
 
   // Handle foreground incoming auto-start alarm & user taps on background notifications
@@ -166,6 +225,10 @@ export default function RootLayout() {
     });
 
     const responseSub = addNotificationResponseReceivedListener((response) => {
+      const notifId = response.notification.request.identifier;
+      void writeJsonItem(LAST_HANDLED_NOTIF_KEY, notifId);
+      void clearStaleLastNotificationResponse();
+
       const data = response.notification.request.content.data;
       const kind = typeof data?.kind === 'string' ? data.kind : undefined;
       const taskId = typeof data?.taskId === 'string' ? data.taskId : undefined;

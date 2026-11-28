@@ -27,6 +27,8 @@ import {
   type LiveFrameEvaluation,
 } from '@/features/checkpoints/checkpointAnalyzer';
 import {
+  ALARM_UNTOUCHED_TIMEOUT_MS,
+  canSkipAndRescheduleTask,
   formatTimeShort,
   getLocalDateKey,
   getTaskSessionDurationMinutes,
@@ -37,10 +39,19 @@ import {
   stopFocusAlarmSound,
 } from '@/services/native/focusAlarmAudio';
 import {
+  disableAlarmExitLock,
+  enableAlarmExitLock,
+  suppressExitLockForPermissionDialog,
+} from '@/services/native/focusExitLock';
+import {
   isNativeLiveCameraAvailable,
   subscribeToLiveCameraStatus,
   subscribeToLiveVisionFrames,
 } from '@/services/native/focusVisionBridge';
+import {
+  clearStaleLastNotificationResponse,
+  dismissDeliveredNotifications,
+} from '@/services/notifications/notificationService';
 import { useFocusStore } from '@/store/focusStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useTaskStore } from '@/store/taskStore';
@@ -79,12 +90,16 @@ export default function CameraCheckpointScreen() {
   const updateTask = useTaskStore((s) => s.updateTask);
   const preferences = useSettingsStore((s) => s.preferences);
   const showToast = useSettingsStore((s) => s.showToast);
+  const hideToast = useSettingsStore((s) => s.hideToast);
 
   const activeSession = useFocusStore((s) => s.activeSession);
   const startSession = useFocusStore((s) => s.startSession);
   const recordCheckpointResult = useFocusStore((s) => s.recordCheckpointResult);
   const exitCheckpointToActive = useFocusStore((s) => s.exitCheckpointToActive);
   const skipTaskBeforeStart = useFocusStore((s) => s.skipTaskBeforeStart);
+  const missUntouchedAlarmAndReschedule = useFocusStore(
+    (s) => s.missUntouchedAlarmAndReschedule,
+  );
 
   const isGateMode = mode === 'gate' || !activeSession;
   const isAlarmMode = isGateMode && paramAlarm === '1';
@@ -116,8 +131,9 @@ export default function CameraCheckpointScreen() {
   const [isScreenFocused, setIsScreenFocused] = useState(true);
   const [isAppActive, setIsAppActive] = useState(() => AppState.currentState === 'active');
   const [hoverElapsedSeconds, setHoverElapsedSeconds] = useState(0);
+  const [nowClockMs, setNowClockMs] = useState(() => Date.now());
 
-  // Refs for race-free real-time frame evaluation and strict navigation lock
+  // Refs for race-free real-time frame evaluation, untouched alarm tracking & strict navigation lock
   const activeTargetRef = useRef<CheckpointTargetItem>(targetItem);
   const consecutiveMatchesRef = useRef(0);
   const blurGraceUsedRef = useRef(false);
@@ -125,8 +141,17 @@ export default function CameraCheckpointScreen() {
   const allowExitRef = useRef(false);
   const lastLockWarningAtRef = useRef(0);
   const canShowSkipRef = useRef(false);
+  const canSkipByDeadlineRef = useRef(true);
+  const lastUserTouchAtRef = useRef(0);
+  const prevSessionBindKeyRef = useRef(sessionBindKey);
 
-  const canShowSkipButton = isGateMode && hoverElapsedSeconds >= SKIP_UNLOCK_HOVER_SECONDS;
+  // Version 9 Item #2: Hide & block Skip when <= 1 hour (<= 3,600,000 ms) remains before deadline
+  const canSkipByDeadline = useMemo(
+    () => canSkipAndRescheduleTask(linkedTask, nowClockMs),
+    [linkedTask, nowClockMs],
+  );
+  const canShowSkipButton =
+    isGateMode && hoverElapsedSeconds >= SKIP_UNLOCK_HOVER_SECONDS && canSkipByDeadline;
 
   useEffect(() => {
     activeTargetRef.current = targetItem;
@@ -134,7 +159,8 @@ export default function CameraCheckpointScreen() {
 
   useEffect(() => {
     canShowSkipRef.current = canShowSkipButton;
-  }, [canShowSkipButton]);
+    canSkipByDeadlineRef.current = canSkipByDeadline;
+  }, [canShowSkipButton, canSkipByDeadline]);
 
   const nativeStreamAvailable = isNativeLiveCameraAvailable();
 
@@ -149,18 +175,31 @@ export default function CameraCheckpointScreen() {
     return preferences.focusDefaultMinutes || 45;
   }, [paramDuration, linkedTask, preferences.focusDefaultMinutes]);
 
-  // Track screen focus state so the 30-second hover timer only ticks while actively focused
-  useFocusEffect(
-    useCallback(() => {
-      setIsScreenFocused(true);
-      return () => {
-        setIsScreenFocused(false);
-      };
-    }, []),
-  );
+  const recordUserTouch = useCallback(() => {
+    lastUserTouchAtRef.current = Date.now();
+  }, []);
 
-  // Reset detector tracking and 30-second skip timer whenever a fresh gate session opens
+  // Immediately clear any status-bar/heads-up alarm banners when the AI Camera Gate mounts
   useEffect(() => {
+    void dismissDeliveredNotifications();
+  }, []);
+
+  // Keep wall-clock timestamp updated every 1s on Gate Mode so the 1-hour deadline lock stays exact
+  useEffect(() => {
+    if (!isGateMode || !isScreenFocused) return;
+    const clockId = setInterval(() => {
+      setNowClockMs(Date.now());
+    }, 1000);
+    return () => clearInterval(clockId);
+  }, [isGateMode, isScreenFocused]);
+
+  // Reset detector tracking and 30-second skip timer ONLY when switching to a fresh session
+  useEffect(() => {
+    lastUserTouchAtRef.current = Date.now();
+    if (prevSessionBindKeyRef.current === sessionBindKey) {
+      return;
+    }
+    prevSessionBindKeyRef.current = sessionBindKey;
     consecutiveMatchesRef.current = 0;
     verifiedLockRef.current = false;
     allowExitRef.current = false;
@@ -169,8 +208,10 @@ export default function CameraCheckpointScreen() {
       setVerified(false);
       setLiveEval(null);
       setMountError(null);
+      setTorchEnabled(false);
       setAlarmRinging(isAlarmMode);
       setHoverElapsedSeconds(0);
+      setNowClockMs(Date.now());
       setCameraInstanceKey((k) => k + 1);
     }, 0);
     return () => {
@@ -184,11 +225,24 @@ export default function CameraCheckpointScreen() {
       const active = state === 'active';
       setIsAppActive(active);
       if (active) {
+        setNowClockMs(Date.now());
         void getPermission();
       }
     });
     return () => sub.remove();
   }, [getPermission]);
+
+  // Version 9 Item #7: Activate Android Screen Pinning + Home/Recents Foreground Re-Anchor Lock
+  // during automatic session alarms, and ALWAYS release cleanly on unmount/verification/skip.
+  useEffect(() => {
+    if (!isAlarmMode || !isScreenFocused || verified || !permission?.granted) {
+      return;
+    }
+    void enableAlarmExitLock(linkedTask?.id ?? null, targetItem);
+    return () => {
+      void disableAlarmExitLock();
+    };
+  }, [isAlarmMode, isScreenFocused, verified, permission?.granted, linkedTask?.id, targetItem]);
 
   // Track active camera hover time on AI Camera Gate; unlock Skip button strictly after 30 seconds
   const isCameraHoverActive =
@@ -216,17 +270,41 @@ export default function CameraCheckpointScreen() {
   // Play native looping alarm sound + vibration while waiting for scan on auto-start alarm
   useEffect(() => {
     if (!isAlarmMode) return;
+    lastUserTouchAtRef.current = Date.now();
     void startFocusAlarmSound();
     return () => {
       void stopFocusAlarmSound();
     };
   }, [isAlarmMode]);
 
+  const silenceAlarm = useCallback(async () => {
+    setAlarmRinging(false);
+    await stopFocusAlarmSound();
+  }, []);
+
+  const clearGateWarningToast = useCallback(() => {
+    const currentToast = useSettingsStore.getState().toast;
+    if (
+      currentToast?.message.startsWith('Hover over your ') ||
+      currentToast?.message.startsWith('1 hour or less ')
+    ) {
+      hideToast();
+    }
+  }, [hideToast]);
+
   const notifyGateLocked = useCallback(() => {
+    if (allowExitRef.current || verifiedLockRef.current) return;
     const now = Date.now();
     if (now - lastLockWarningAtRef.current < 1600) return;
     lastLockWarningAtRef.current = now;
     const label = getCheckpointItemOption(activeTargetRef.current).shortLabel.toLowerCase();
+    if (!canSkipByDeadlineRef.current) {
+      showToast(
+        `1 hour or less before deadline — skipping is locked. Scan your ${label} to start.`,
+        'warning',
+      );
+      return;
+    }
     showToast(
       canShowSkipRef.current
         ? `Hover over your ${label} to auto-start, or tap Skip & Reschedule (+1 hour).`
@@ -235,50 +313,124 @@ export default function CameraCheckpointScreen() {
     );
   }, [showToast]);
 
-  // Block BOTH Android hardware Back button AND swipe-back gestures on AI Camera Gate
+  // Untouched Alarm Auto-Miss (3 continuous minutes untouched -> stop alarm, release lock, mark Missed)
+  const handleUntouchedAlarmTimeout = useCallback(async () => {
+    if (verifiedLockRef.current) return;
+    verifiedLockRef.current = true;
+    setTorchEnabled(false);
+    setHoverElapsedSeconds(0);
+    await disableAlarmExitLock();
+    await silenceAlarm();
+    await clearStaleLastNotificationResponse();
+    clearGateWarningToast();
+
+    const { rescheduledForIso } = await missUntouchedAlarmAndReschedule(
+      linkedTask?.id ?? null,
+      linkedTask?.title ?? 'Scheduled Focus Session',
+      plannedMinutes,
+    );
+
+    if (rescheduledForIso) {
+      const nextLabel = formatTimeShort(new Date(rescheduledForIso));
+      showToast(
+        `Alarm untouched for 3 min — marked Missed & rescheduled for ${nextLabel} (+1 hr).`,
+        'warning',
+      );
+    } else {
+      showToast(
+        'Alarm untouched for 3 min — marked Missed (within 1h of due date).',
+        'warning',
+      );
+    }
+
+    allowExitRef.current = true;
+    router.replace('/focus/completed');
+  }, [
+    silenceAlarm,
+    clearGateWarningToast,
+    missUntouchedAlarmAndReschedule,
+    linkedTask?.id,
+    linkedTask?.title,
+    plannedMinutes,
+    showToast,
+  ]);
+
   useEffect(() => {
-    if (!isGateMode) return;
-
-    const nav = navigation as unknown as {
-      setOptions: (options: Record<string, unknown>) => void;
-      addListener: (
-        event: 'beforeRemove',
-        callback: (e: { preventDefault: () => void }) => void,
-      ) => () => void;
+    if (!isAlarmMode || !alarmRinging || verified || !isScreenFocused) {
+      return;
+    }
+    if (lastUserTouchAtRef.current === 0) {
+      lastUserTouchAtRef.current = Date.now();
+    }
+    const intervalId = setInterval(() => {
+      if (verifiedLockRef.current) return;
+      if (Date.now() - lastUserTouchAtRef.current >= ALARM_UNTOUCHED_TIMEOUT_MS) {
+        void handleUntouchedAlarmTimeout();
+      }
+    }, 1000);
+    return () => {
+      clearInterval(intervalId);
     };
+  }, [isAlarmMode, alarmRinging, verified, isScreenFocused, handleUntouchedAlarmTimeout]);
 
-    nav.setOptions({ gestureEnabled: false });
+  // Focus-scoped Android hardware Back & swipe-back lock
+  useFocusEffect(
+    useCallback(() => {
+      setIsScreenFocused(true);
+      setNowClockMs(Date.now());
+      lastUserTouchAtRef.current = Date.now();
 
-    const beforeRemoveSub = nav.addListener('beforeRemove', (e) => {
-      if (allowExitRef.current) return;
-      e.preventDefault();
-      notifyGateLocked();
-    });
+      const nav = navigation as unknown as {
+        isFocused?: () => boolean;
+        setOptions: (options: Record<string, unknown>) => void;
+        addListener: (
+          event: 'beforeRemove',
+          callback: (e: { preventDefault: () => void }) => void,
+        ) => () => void;
+      };
 
-    const backSub =
-      Platform.OS === 'android'
-        ? BackHandler.addEventListener('hardwareBackPress', () => {
-            if (allowExitRef.current) return false;
+      if (isGateMode) {
+        nav.setOptions({ gestureEnabled: false });
+      }
+
+      const beforeRemoveSub = isGateMode
+        ? nav.addListener('beforeRemove', (e) => {
+            if (allowExitRef.current) return;
+            e.preventDefault();
             notifyGateLocked();
-            return true;
           })
         : null;
 
-    return () => {
-      beforeRemoveSub();
-      backSub?.remove();
-    };
-  }, [isGateMode, navigation, notifyGateLocked]);
+      const backSub =
+        isGateMode && Platform.OS === 'android'
+          ? BackHandler.addEventListener('hardwareBackPress', () => {
+              if (allowExitRef.current || nav.isFocused?.() === false) {
+                return false;
+              }
+              notifyGateLocked();
+              return true;
+            })
+          : null;
 
-  const silenceAlarm = useCallback(async () => {
-    setAlarmRinging(false);
-    await stopFocusAlarmSound();
-  }, []);
+      return () => {
+        setIsScreenFocused(false);
+        setTorchEnabled(false);
+        void disableAlarmExitLock();
+        beforeRemoveSub?.();
+        backSub?.remove();
+        clearGateWarningToast();
+      };
+    }, [isGateMode, navigation, notifyGateLocked, clearGateWarningToast]),
+  );
 
   const unlockAndStartFocusSession = useCallback(
     async (evaluation: LiveFrameEvaluation) => {
       setHoverElapsedSeconds(0);
+      setTorchEnabled(false);
+      await disableAlarmExitLock();
       await silenceAlarm();
+      await clearStaleLastNotificationResponse();
+      clearGateWarningToast();
       if (Platform.OS !== 'web') {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       }
@@ -291,6 +443,7 @@ export default function CameraCheckpointScreen() {
         if (linkedTask) {
           await updateTask(linkedTask.id, {
             lastAutoStartedDate: getLocalDateKey(new Date()),
+            lastSkippedAt: null,
             rescheduledStartAt: null,
             status: 'in_progress',
           });
@@ -329,6 +482,7 @@ export default function CameraCheckpointScreen() {
     },
     [
       silenceAlarm,
+      clearGateWarningToast,
       isGateMode,
       linkedTask,
       updateTask,
@@ -340,7 +494,7 @@ export default function CameraCheckpointScreen() {
     ],
   );
 
-  // Subscribe to continuous native CameraX + center-ROI ML Kit Image Labeling & OCR frames (~2.5 FPS)
+  // Subscribe to continuous native CameraX + center-ROI MediaPipe 3D Object Detector frames (~2.5 FPS)
   useEffect(() => {
     if (!permission?.granted || !nativeStreamAvailable) return;
 
@@ -355,7 +509,6 @@ export default function CameraCheckpointScreen() {
     const frameSub = subscribeToLiveVisionFrames((frame) => {
       if (verifiedLockRef.current) return;
 
-      // Ignore any stale in-flight frame belonging to a different session target
       const currentTarget = activeTargetRef.current;
       if (frame.targetItem && frame.targetItem !== currentTarget) {
         return;
@@ -365,6 +518,7 @@ export default function CameraCheckpointScreen() {
       setLiveEval(evalResult);
 
       if (evalResult.matched) {
+        blurGraceUsedRef.current = false;
         const nextCount = consecutiveMatchesRef.current + 1;
         consecutiveMatchesRef.current = nextCount;
         setConsecutiveMatches(nextCount);
@@ -374,9 +528,15 @@ export default function CameraCheckpointScreen() {
           setVerified(true);
           void unlockAndStartFocusSession(evalResult);
         }
-      } else if (consecutiveMatchesRef.current !== 0) {
-        consecutiveMatchesRef.current = 0;
-        setConsecutiveMatches(0);
+      } else if (evalResult.hardRejected || blurGraceUsedRef.current) {
+        blurGraceUsedRef.current = false;
+        if (consecutiveMatchesRef.current !== 0) {
+          consecutiveMatchesRef.current = 0;
+          setConsecutiveMatches(0);
+        }
+      } else if (consecutiveMatchesRef.current > 0) {
+        // Allow 1 transitional autofocus-blur frame before resetting match streak
+        blurGraceUsedRef.current = true;
       }
     });
 
@@ -386,15 +546,55 @@ export default function CameraCheckpointScreen() {
     };
   }, [permission?.granted, nativeStreamAvailable, unlockAndStartFocusSession]);
 
+  const handleToggleTorch = () => {
+    recordUserTouch();
+    if (facing === 'front') {
+      setFacing('back');
+      setTorchEnabled(true);
+      return;
+    }
+    setTorchEnabled((prev) => !prev);
+  };
+
+  const handleFlipCamera = () => {
+    recordUserTouch();
+    setFacing((current) => {
+      const next = current === 'back' ? 'front' : 'back';
+      if (next === 'front') {
+        setTorchEnabled(false);
+      }
+      return next;
+    });
+  };
+
   const handleSkipGate = async () => {
+    recordUserTouch();
+    // Version 9 Item #2: Strictly block skipping when 1 hour or less remains before deadline
+    if (!canSkipAndRescheduleTask(linkedTask, Date.now())) {
+      showToast(
+        '1 hour or less remains before your deadline — Skip & Reschedule is disabled.',
+        'warning',
+      );
+      return;
+    }
+
     verifiedLockRef.current = true;
+    setTorchEnabled(false);
     setHoverElapsedSeconds(0);
+    hideToast();
     await silenceAlarm();
+    await clearStaleLastNotificationResponse();
+
+    // Version 9 Item #6: Atomically persist Skipped + lastSkippedAt + +1h rescheduledStartAt
+    // to storage BEFORE releasing exit lock and closing the gate.
     const { rescheduledForIso, markedMissed } = await skipTaskBeforeStart(
       linkedTask?.id ?? null,
       linkedTask?.title ?? 'Scheduled Focus Session',
       plannedMinutes,
     );
+
+    await disableAlarmExitLock();
+
     if (markedMissed || !rescheduledForIso) {
       showToast(
         'Due date reached — marked Missed with zero +1h retries.',
@@ -412,6 +612,10 @@ export default function CameraCheckpointScreen() {
   };
 
   const handleReturnMidSession = async () => {
+    recordUserTouch();
+    setTorchEnabled(false);
+    await disableAlarmExitLock();
+    clearGateWarningToast();
     await exitCheckpointToActive();
     allowExitRef.current = true;
     router.replace('/focus/active');
@@ -425,237 +629,254 @@ export default function CameraCheckpointScreen() {
 
   return (
     <ScreenBackground variant="checkpoint">
-      <ScrollView
-        contentContainerStyle={[
-          styles.scrollContent,
-          {
-            paddingTop: insets.top + Spacing.md,
-            paddingBottom: insets.bottom + Spacing.xxl,
-          },
-        ]}
-        showsVerticalScrollIndicator={false}
-        showsHorizontalScrollIndicator={false}
-      >
-        <View style={styles.inner}>
-          {/* Top Bar: X close button intentionally removed in Gate Mode so user cannot bypass */}
-          <View style={styles.topRow}>
-            {isGateMode ? (
-              <View style={styles.lockBadge}>
-                <AppIcon name="lock" size={16} color="#55dda0" />
-              </View>
-            ) : (
-              <Pressable
-                onPress={() => void handleReturnMidSession()}
-                accessibilityLabel="Return to focus"
-                style={styles.topBtn}
-              >
-                <AppIcon name="close" size={20} color="#ffffff" />
-              </Pressable>
-            )}
-            <Text style={[Typography.h3, { color: '#ffffff' }]}>
-              {isGateMode ? 'AI Camera Gate' : 'AI Visual Checkpoint'}
-            </Text>
-            <View style={styles.topSpacer} />
-          </View>
-
-          {/* Active Ringing Alarm Banner */}
-          {alarmRinging ? (
-            <View style={styles.alarmBanner}>
-              <AppIcon name="bell" size={18} color="#ffc83d" />
-              <View style={styles.alarmCopy}>
-                <Text style={[Typography.bodySemiBold, { color: '#ffc83d' }]}>
-                  Focus Alarm Active
-                </Text>
-                <Text style={[Typography.small, { color: 'rgba(255,255,255,0.88)' }]}>
-                  Hover over your {targetShortLabel.toLowerCase()} to silence the alarm and
-                  auto-start {linkedTask ? `"${linkedTask.title}"` : 'your focus block'}.
-                </Text>
-              </View>
-            </View>
-          ) : null}
-
-          {!permission ? (
-            <View style={styles.centerBox}>
-              <Text style={[Typography.body, { color: 'rgba(255,255,255,0.72)' }]}>
-                Checking camera permissions...
-              </Text>
-            </View>
-          ) : !permission.granted ? (
-            <View style={styles.explainerWrap}>
-              <PermissionExplainer
-                icon="camera"
-                title={`Hover over your ${targetShortLabel} to start`}
-                description={
-                  permission.canAskAgain
-                    ? `Allow camera access so offline Google ML Kit + OCR can verify your ${targetShortLabel.toLowerCase()} hands-free before starting.`
-                    : 'Camera access was previously denied. Open Android App Settings to allow Camera permission, then return here.'
-                }
-                privacyNote="Offline Google ML Kit · Frame deleted immediately (imagePath: null)."
-                primaryLabel={
-                  permission.canAskAgain ? 'Allow Camera Access' : 'Open App Settings'
-                }
-                onPrimaryPress={() => {
-                  if (permission.canAskAgain) {
-                    void requestPermission();
-                  } else {
-                    void Linking.openSettings();
-                  }
-                }}
-                secondaryLabel={
-                  isGateMode
-                    ? canShowSkipButton
-                      ? 'Skip & Reschedule (+1 hour)'
-                      : undefined
-                    : 'Return to Focus'
-                }
-                onSecondaryPress={
-                  isGateMode
-                    ? canShowSkipButton
-                      ? () => void handleSkipGate()
-                      : undefined
-                    : () => void handleReturnMidSession()
-                }
-              />
-              {permission.canAskAgain ? (
+      <View style={styles.flexOne} onTouchStart={recordUserTouch}>
+        <ScrollView
+          contentContainerStyle={[
+            styles.scrollContent,
+            {
+              paddingTop: insets.top + Spacing.md,
+              paddingBottom: insets.bottom + Spacing.xxl,
+            },
+          ]}
+          showsVerticalScrollIndicator={false}
+          showsHorizontalScrollIndicator={false}
+        >
+          <View style={styles.inner}>
+            {/* Top Bar: X close button intentionally removed in Gate Mode so user cannot bypass */}
+            <View style={styles.topRow}>
+              {isGateMode ? (
+                <View style={styles.lockBadge}>
+                  <AppIcon name="lock" size={16} color="#55dda0" />
+                </View>
+              ) : (
                 <Pressable
-                  onPress={() => void Linking.openSettings()}
-                  style={styles.settingsShortcut}
+                  onPress={() => void handleReturnMidSession()}
+                  accessibilityLabel="Return to focus"
+                  style={styles.topBtn}
                 >
-                  <Text style={[Typography.small, { color: palette.accentMint, fontWeight: '700' }]}>
-                    Permission blocked? Open App Settings
-                  </Text>
+                  <AppIcon name="close" size={20} color="#ffffff" />
                 </Pressable>
-              ) : null}
+              )}
+              <Text style={[Typography.h3, { color: '#ffffff' }]}>
+                {isGateMode ? 'AI Camera Gate' : 'AI Visual Checkpoint'}
+              </Text>
+              <View style={styles.topSpacer} />
             </View>
-          ) : (
-            <View style={styles.cameraFlow}>
-              {/* Active Required Target Card (Read-Only from Task/Setup Configuration) */}
-              <View style={styles.targetBanner}>
-                <View style={styles.targetIconBox}>
-                  <AppIcon name="target" size={18} color="#55dda0" />
-                </View>
+
+            {/* Active Ringing Alarm Banner */}
+            {alarmRinging ? (
+              <View style={styles.alarmBanner}>
+                <AppIcon name="bell" size={18} color="#ffc83d" />
                 <View style={styles.alarmCopy}>
-                  <Text style={[Typography.small, { color: 'rgba(255,255,255,0.62)' }]}>
-                    {linkedTask ? linkedTask.title : `${plannedMinutes} min focus session`}
+                  <Text style={[Typography.bodySemiBold, { color: '#ffc83d' }]}>
+                    Focus Alarm Active · Exit Locked
                   </Text>
-                  <Text style={[Typography.bodySemiBold, { color: '#ffffff' }]}>
-                    Required: {itemOption.label}
+                  <Text style={[Typography.small, { color: 'rgba(255,255,255,0.88)' }]}>
+                    Center your physical {targetShortLabel.toLowerCase()} inside the brackets to
+                    silence the alarm and unlock {linkedTask ? `"${linkedTask.title}"` : 'focus'}.
                   </Text>
                 </View>
               </View>
+            ) : null}
 
-              {/* Hands-Free Continuous Hover Camera Frame */}
-              <CheckpointCameraFrame
-                cameraRef={cameraRef}
-                facing={facing}
-                targetItem={targetItem}
-                active={!verified}
-                cameraInstanceKey={cameraInstanceKey}
-                onFlipCamera={() => setFacing((c) => (c === 'back' ? 'front' : 'back'))}
-                mountError={mountError}
-                onMountError={setMountError}
-                detectedOverlayLabel={overlayLabel}
-                consecutiveMatches={consecutiveMatches}
-                requiredMatches={REQUIRED_CONSECUTIVE_FRAMES}
-                isVerified={verified}
-                liveConfidence={liveEval?.confidence ?? 0}
-              />
-
-              {/* Real-Time Hands-Free Hover Readout (Zero Manual Capture Button) */}
-              <View
-                style={[
-                  styles.liveStatusCard,
-                  {
-                    borderColor: verified
-                      ? '#55dda0'
-                      : consecutiveMatches > 0
-                        ? '#ffc83d'
-                        : 'rgba(255,255,255,0.14)',
-                    backgroundColor: verified
-                      ? 'rgba(34, 181, 115, 0.22)'
-                      : 'rgba(255,255,255,0.07)',
-                  },
-                ]}
-              >
-                <View style={styles.liveHeaderRow}>
-                  <AppIcon
-                    name={verified ? 'check' : 'camera'}
-                    size={18}
-                    color={verified ? '#55dda0' : '#ffc83d'}
-                  />
-                  <Text style={[Typography.bodySemiBold, { color: '#ffffff', flex: 1 }]}>
-                    {verified
-                      ? `Hovering... Auto-starting ✓`
-                      : !nativeStreamAvailable
-                        ? 'Hands-free ML Kit requires the Android APK'
-                        : consecutiveMatches > 0
-                          ? `Hold steady (${consecutiveMatches}/${REQUIRED_CONSECUTIVE_FRAMES} frames matched)...`
-                          : `Hover camera over your ${targetShortLabel.toLowerCase()}`}
-                  </Text>
-                </View>
-
-                <Text style={[Typography.small, { color: 'rgba(255,255,255,0.78)', lineHeight: 18 }]}>
-                  {!nativeStreamAvailable
-                    ? 'Rebuild your Android APK with EAS to run continuous center-cropped Google ML Kit + OCR hover detection offline.'
-                    : liveEval?.statusMessage || itemOption.promptHint}
+            {!permission ? (
+              <View style={styles.centerBox}>
+                <Text style={[Typography.body, { color: 'rgba(255,255,255,0.72)' }]}>
+                  Checking camera permissions...
                 </Text>
-
-                {liveEval && liveEval.topLabels.length > 0 ? (
-                  <View style={styles.tagChipsRow}>
-                    {liveEval.topLabels.slice(0, 3).map((lbl) => (
-                      <View key={lbl.text} style={styles.liveTagPill}>
-                        <Text style={[Typography.small, { color: '#d7f3e4', fontSize: 11 }]}>
-                          {lbl.text} · {Math.round(lbl.confidence * 100)}%
-                        </Text>
-                      </View>
-                    ))}
-                    {liveEval.ocrMatched && liveEval.ocrSnippet ? (
-                      <View style={[styles.liveTagPill, styles.ocrTagPill]}>
-                        <Text style={[Typography.small, { color: '#55dda0', fontSize: 11, fontWeight: '700' }]}>
-                          OCR: &ldquo;{liveEval.ocrSnippet}&rdquo;
-                        </Text>
-                      </View>
-                    ) : null}
-                  </View>
+              </View>
+            ) : !permission.granted ? (
+              <View style={styles.explainerWrap}>
+                <PermissionExplainer
+                  icon="camera"
+                  title={`Hover over your ${targetShortLabel} to start`}
+                  description={
+                    permission.canAskAgain
+                      ? `Allow camera access so offline MediaPipe 3D Object AI can verify your ${targetShortLabel.toLowerCase()} hands-free before starting.`
+                      : 'Camera access was previously denied. Open Android App Settings to allow Camera permission, then return here.'
+                  }
+                  privacyNote="Offline MediaPipe 3D Object AI · Frame deleted immediately (imagePath: null)."
+                  primaryLabel={
+                    permission.canAskAgain ? 'Allow Camera Access' : 'Open App Settings'
+                  }
+                  onPrimaryPress={() => {
+                    recordUserTouch();
+                    void suppressExitLockForPermissionDialog(20_000);
+                    if (permission.canAskAgain) {
+                      void requestPermission();
+                    } else {
+                      void Linking.openSettings();
+                    }
+                  }}
+                  secondaryLabel={
+                    isGateMode
+                      ? canShowSkipButton
+                        ? 'Skip & Reschedule (+1 hour)'
+                        : undefined
+                      : 'Return to Focus'
+                  }
+                  onSecondaryPress={
+                    isGateMode
+                      ? canShowSkipButton
+                        ? () => void handleSkipGate()
+                        : undefined
+                      : () => void handleReturnMidSession()
+                  }
+                />
+                {permission.canAskAgain ? (
+                  <Pressable
+                    onPress={() => {
+                      recordUserTouch();
+                      void suppressExitLockForPermissionDialog(20_000);
+                      void Linking.openSettings();
+                    }}
+                    style={styles.settingsShortcut}
+                  >
+                    <Text
+                      style={[Typography.small, { color: palette.accentMint, fontWeight: '700' }]}
+                    >
+                      Permission blocked? Open App Settings
+                    </Text>
+                  </Pressable>
                 ) : null}
               </View>
+            ) : (
+              <View style={styles.cameraFlow}>
+                {/* Active Required Target Card (Read-Only from Task/Setup Configuration) */}
+                <View style={styles.targetBanner}>
+                  <View style={styles.targetIconBox}>
+                    <AppIcon name="target" size={18} color="#55dda0" />
+                  </View>
+                  <View style={styles.alarmCopy}>
+                    <Text style={[Typography.small, { color: 'rgba(255,255,255,0.62)' }]}>
+                      {linkedTask ? linkedTask.title : `${plannedMinutes} min focus session`}
+                    </Text>
+                    <Text style={[Typography.bodySemiBold, { color: '#ffffff' }]}>
+                      Required: {itemOption.label}
+                    </Text>
+                  </View>
+                </View>
 
-              {/* Skip & Reschedule (+1 hour) is hidden until 30s of active camera hovering elapse */}
-              {isGateMode ? (
-                canShowSkipButton ? (
+                {/* Hands-Free Continuous Hover Camera Frame */}
+                <CheckpointCameraFrame
+                  cameraRef={cameraRef}
+                  facing={facing}
+                  targetItem={targetItem}
+                  active={!verified}
+                  cameraInstanceKey={cameraInstanceKey}
+                  torchEnabled={torchEnabled}
+                  onToggleTorch={handleToggleTorch}
+                  onFlipCamera={handleFlipCamera}
+                  mountError={mountError}
+                  onMountError={setMountError}
+                  detectedOverlayLabel={overlayLabel}
+                  consecutiveMatches={consecutiveMatches}
+                  requiredMatches={REQUIRED_CONSECUTIVE_FRAMES}
+                  isVerified={verified}
+                  liveConfidence={liveEval?.confidence ?? 0}
+                />
+
+                {/* Real-Time Hands-Free 3D Object Readout */}
+                <View
+                  style={[
+                    styles.liveStatusCard,
+                    {
+                      borderColor: verified
+                        ? '#55dda0'
+                        : consecutiveMatches > 0
+                          ? '#ffc83d'
+                          : 'rgba(255,255,255,0.14)',
+                      backgroundColor: verified
+                        ? 'rgba(34, 181, 115, 0.22)'
+                        : 'rgba(255,255,255,0.07)',
+                    },
+                  ]}
+                >
+                  <View style={styles.liveHeaderRow}>
+                    <AppIcon
+                      name={verified ? 'check' : 'camera'}
+                      size={18}
+                      color={verified ? '#55dda0' : '#ffc83d'}
+                    />
+                    <Text style={[Typography.bodySemiBold, { color: '#ffffff', flex: 1 }]}>
+                      {verified
+                        ? `Hovering... Auto-starting ✓`
+                        : !nativeStreamAvailable
+                          ? 'Offline 3D Object AI requires the Android APK'
+                          : consecutiveMatches > 0
+                            ? `Hold steady (${consecutiveMatches}/${REQUIRED_CONSECUTIVE_FRAMES} frames matched)...`
+                            : `Hover camera over your ${targetShortLabel.toLowerCase()}`}
+                    </Text>
+                  </View>
+
+                  <Text
+                    style={[Typography.small, { color: 'rgba(255,255,255,0.78)', lineHeight: 18 }]}
+                  >
+                    {!nativeStreamAvailable
+                      ? 'Rebuild your Android APK with EAS to run offline MediaPipe EfficientDet-Lite2 3D object detection.'
+                      : liveEval?.statusMessage || itemOption.promptHint}
+                  </Text>
+
+                  {liveEval && liveEval.topLabels.length > 0 ? (
+                    <View style={styles.tagChipsRow}>
+                      {liveEval.topLabels.slice(0, 3).map((lbl) => (
+                        <View key={lbl.text} style={styles.liveTagPill}>
+                          <Text style={[Typography.small, { color: '#d7f3e4', fontSize: 11 }]}>
+                            {lbl.text} · {Math.round(lbl.confidence * 100)}%
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                  ) : null}
+                </View>
+
+                {/* Skip & Reschedule (+1 hour): hidden until 30s AND strictly disabled when <= 1h to deadline */}
+                {isGateMode ? (
+                  canShowSkipButton ? (
+                    <SecondaryButton
+                      title="Skip & Reschedule (+1 hour)"
+                      variant="dangerOutline"
+                      compact
+                      fullWidth
+                      onPress={() => void handleSkipGate()}
+                    />
+                  ) : hoverElapsedSeconds >= SKIP_UNLOCK_HOVER_SECONDS && !canSkipByDeadline ? (
+                    <View style={styles.finalHourLockPill}>
+                      <AppIcon name="lock" size={14} color="#ffc83d" />
+                      <Text style={[Typography.small, styles.finalHourLockText]}>
+                        1 hour or less before deadline — Skip &amp; Reschedule is locked.
+                      </Text>
+                    </View>
+                  ) : null
+                ) : (
                   <SecondaryButton
-                    title="Skip & Reschedule (+1 hour)"
-                    variant="dangerOutline"
+                    title="Return to Focus"
+                    variant="ghost"
                     compact
                     fullWidth
-                    onPress={() => void handleSkipGate()}
+                    onPress={() => void handleReturnMidSession()}
                   />
-                ) : null
-              ) : (
-                <SecondaryButton
-                  title="Return to Focus"
-                  variant="ghost"
-                  compact
-                  fullWidth
-                  onPress={() => void handleReturnMidSession()}
-                />
-              )}
+                )}
 
-              <View style={styles.privacyFooter}>
-                <AppIcon name="lock" size={13} color="rgba(255,255,255,0.5)" />
-                <Text style={[Typography.small, styles.privacyText]}>
-                  Offline Google ML Kit · Frame deleted immediately (imagePath: null).
-                </Text>
+                <View style={styles.privacyFooter}>
+                  <AppIcon name="lock" size={13} color="rgba(255,255,255,0.5)" />
+                  <Text style={[Typography.small, styles.privacyText]}>
+                    Offline MediaPipe 3D Object AI · Frame deleted immediately (imagePath: null).
+                  </Text>
+                </View>
               </View>
-            </View>
-          )}
-        </View>
-      </ScrollView>
+            )}
+          </View>
+        </ScrollView>
+      </View>
     </ScreenBackground>
   );
 }
 
 const styles = StyleSheet.create({
+  flexOne: {
+    flex: 1,
+  },
   scrollContent: {
     flexGrow: 1,
     paddingHorizontal: Spacing.xl,
@@ -766,10 +987,21 @@ const styles = StyleSheet.create({
     borderRadius: Radii.full,
     backgroundColor: 'rgba(255,255,255,0.1)',
   },
-  ocrTagPill: {
-    backgroundColor: 'rgba(85, 221, 160, 0.18)',
+  finalHourLockPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 10,
+    paddingHorizontal: Spacing.md,
+    borderRadius: Radii.md,
+    backgroundColor: 'rgba(255, 200, 61, 0.14)',
     borderWidth: 1,
-    borderColor: 'rgba(85, 221, 160, 0.45)',
+    borderColor: 'rgba(255, 200, 61, 0.35)',
+  },
+  finalHourLockText: {
+    color: '#ffc83d',
+    fontWeight: '600',
   },
   privacyFooter: {
     flexDirection: 'row',

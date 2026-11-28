@@ -5,6 +5,8 @@ import {
   AndroidNotificationPriority,
   AndroidNotificationVisibility,
   cancelScheduledNotificationAsync,
+  clearLastNotificationResponseAsync,
+  dismissAllNotificationsAsync,
   getAllScheduledNotificationsAsync,
   getPermissionsAsync,
   requestPermissionsAsync,
@@ -26,7 +28,7 @@ import {
   normalizeDailyReminderCount,
 } from '@/features/tasks/antiProcrastinationScheduler';
 import { readJsonItem, STORAGE_KEYS, writeJsonItem } from '@/services/local/storage';
-import type { FocusSession } from '@/types/focus';
+import type { FocusSession, PersistedActiveSession } from '@/types/focus';
 import type { ScheduledReminderPreview, UserPreferences } from '@/types/settings';
 import type { Task } from '@/types/task';
 import { formatDeadlineLabel, getTaskDeadlineState } from '@/utils/date';
@@ -401,9 +403,29 @@ export async function scheduleFocusCompletionNotification(
       type: SchedulableTriggerInputTypes.DATE,
       date: new Date(endTimestampMs),
       channelId: Platform.OS === 'android' ? PROCRASTISTOP_NOTIFICATION_CHANNEL_ID : undefined,
-      delivery: Platform.OS === 'android' ? 'alarmClock' : undefined,
+      // Use bestEffort (setExactAndAllowWhileIdle) — never 'alarmClock' — so Android does not
+      // display an "Alarm is going off at [time]..." banner while a focus session is active.
+      delivery: Platform.OS === 'android' ? 'bestEffort' : undefined,
     },
   });
+}
+
+export async function dismissDeliveredNotifications(): Promise<void> {
+  if (Platform.OS === 'web') return;
+  try {
+    await dismissAllNotificationsAsync();
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function clearStaleLastNotificationResponse(): Promise<void> {
+  if (Platform.OS === 'web') return;
+  try {
+    await clearLastNotificationResponseAsync();
+  } catch {
+    // Non-fatal
+  }
 }
 
 export async function cancelScheduledNotification(id: string | null): Promise<void> {
@@ -426,9 +448,9 @@ async function clearManagedScheduledNotifications(): Promise<void> {
 
 function getPrioritizedOpenTasks(tasks: Task[], nowMs = Date.now()): Task[] {
   return tasks
-    .filter((t) => !isTaskClosedOrTerminal(t) && !isTaskPastDue(t, nowMs))
+    .filter((t) => !isTaskClosedOrTerminal(t, nowMs) && !isTaskPastDue(t, nowMs))
     .sort((a, b) => {
-      // Prioritize tasks explicitly rescheduled (+1h after skip) first
+      // Prioritize tasks explicitly rescheduled (+1h after skip or untouched alarm) first
       const aResched = a.rescheduledStartAt ? new Date(a.rescheduledStartAt).getTime() : null;
       const bResched = b.rescheduledStartAt ? new Date(b.rescheduledStartAt).getTime() : null;
       if (aResched && !bResched) return -1;
@@ -462,9 +484,10 @@ function formatTriggerDayAndTime(date: Date, now: Date): string {
 /**
  * Synchronizes exact OS-level alarms & notifications for all active tasks so they fire
  * reliably even when the app is backgrounded, Doze-idle, or killed:
- * 1) Exact 5-min pre-session warning via AlarmManager.setAlarmClock() / iOS DATE trigger
- * 2) Spaced daily free-will nudges (minimum 3/day) before each task's daily focus start
+ * 1) Exact 5-min pre-session warning via setExactAndAllowWhileIdle / iOS DATE trigger
+ * 2) Full-day 12-hour spaced free-will nudges (minimum 3/day) before each task's daily focus start
  * 3) Alarm-style full-screen auto-start wake-up trigger at exact scheduled session time
+ *    (suppressed from AlarmClock status banners while a focus session is actively running)
  */
 export async function syncScheduledPreSessionAndNudgeNotifications(
   tasks: Task[],
@@ -477,12 +500,22 @@ export async function syncScheduledPreSessionAndNudgeNotifications(
     const nowMs = now.getTime();
     const leadMinutes = Math.max(1, preferences.remindBeforeSessionMinutes || 5);
     const fallbackStart = preferences.defaultDailySessionStartTime || DEFAULT_DAILY_SESSION_TIME;
-    const activeTaskId =
-      activeSession && (activeSession.status === 'active' || activeSession.status === 'paused')
-        ? activeSession.taskId
-        : null;
 
-    const openTasks = getPrioritizedOpenTasks(tasks).slice(0, 6);
+    let resolvedActiveSession = activeSession;
+    if (resolvedActiveSession === undefined) {
+      const persisted = await readJsonItem<PersistedActiveSession>(STORAGE_KEYS.ACTIVE_SESSION);
+      resolvedActiveSession = persisted?.session ?? null;
+    }
+
+    const hasOngoingSession = Boolean(
+      resolvedActiveSession &&
+        (resolvedActiveSession.status === 'active' ||
+          resolvedActiveSession.status === 'paused' ||
+          resolvedActiveSession.status === 'checkpoint'),
+    );
+    const activeTaskId = hasOngoingSession ? (resolvedActiveSession?.taskId ?? null) : null;
+
+    const openTasks = getPrioritizedOpenTasks(tasks, nowMs).slice(0, 6);
 
     let earliestPreSession: { date: Date; sessionDate: Date; title: string } | null = null;
     const plannedAlerts: {
@@ -496,6 +529,9 @@ export async function syncScheduledPreSessionAndNudgeNotifications(
     }[] = [];
 
     for (const task of openTasks) {
+      // Never schedule pre-session, nudge, or alarm notifications for a task currently in focus
+      if (activeTaskId && task.id === activeTaskId) continue;
+
       const nextSession = computeNextDailySessionDate(task, fallbackStart, now);
       if (!nextSession) continue;
 
@@ -528,7 +564,7 @@ export async function syncScheduledPreSessionAndNudgeNotifications(
             : `Focus block in ${leadMinutes} min`,
           body: `"${task.title}" starts at ${formatTimeShort(nextSession)}. Wrap up distractions now.`,
           channelId: PROCRASTISTOP_NOTIFICATION_CHANNEL_ID,
-          useAlarmClock: true,
+          useAlarmClock: false,
           data: {
             kind: 'pre_session',
             taskId: task.id,
@@ -537,7 +573,7 @@ export async function syncScheduledPreSessionAndNudgeNotifications(
         });
       }
 
-      // 2. Dynamic proportional pre-session reminders: Step = (T_start - T_now) / (N + 1), R_k < T_start
+      // 2. Full-day 12-hour pre-session reminders (minimum 3/day) spread evenly before session start
       const reminderCount = normalizeDailyReminderCount(
         task.dailyReminderCount ?? preferences.defaultDailyReminderCount,
       );
@@ -564,9 +600,11 @@ export async function syncScheduledPreSessionAndNudgeNotifications(
       }
 
       // 3. Alarm-style full-screen auto-start wake-up trigger at exact scheduled session time
+      // Avoid AlarmManager.setAlarmClock while a focus session is active so Android never shows
+      // an "Alarm is going off at [time]..." notification mid-session; setAlarmClock is restored
+      // immediately once the active session ends.
       if (
         task.autoStartEnabled !== false &&
-        task.id !== activeTaskId &&
         nextSession.getTime() > nowMs + 2000
       ) {
         plannedAlerts.push({
@@ -575,7 +613,7 @@ export async function syncScheduledPreSessionAndNudgeNotifications(
           title: `Time to focus: ${task.title}`,
           body: `Your ${formatTimeShort(nextSession)} alarm is ringing — scan your desk item to unlock and start.`,
           channelId: PROCRASTISTOP_ALARM_CHANNEL_ID,
-          useAlarmClock: true,
+          useAlarmClock: !hasOngoingSession,
           data: {
             kind: 'auto_start',
             fullScreenAlarm: true,

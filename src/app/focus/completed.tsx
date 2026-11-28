@@ -45,7 +45,9 @@ export default function FocusCompletedScreen() {
   const isSkipped = session?.status === 'skipped';
   const isMissed = session?.status === 'missed';
   const rescheduledIso =
-    !isMissed ? (lastSkippedRescheduledAt ?? linkedTask?.rescheduledStartAt ?? null) : null;
+    isSkipped || isMissed
+      ? (lastSkippedRescheduledAt ?? linkedTask?.rescheduledStartAt ?? null)
+      : null;
   const rescheduledLabel = rescheduledIso
     ? formatTimeShort(new Date(rescheduledIso))
     : '1 hour from now';
@@ -70,6 +72,9 @@ export default function FocusCompletedScreen() {
 
   const handleReturnHome = () => {
     clearLastCompleted();
+    if (router.canDismiss()) {
+      router.dismissAll();
+    }
     router.replace('/(tabs)/home');
   };
 
@@ -136,7 +141,9 @@ export default function FocusCompletedScreen() {
               ]}
             >
               {isMissed
-                ? 'Missed · No +1h Retry'
+                ? rescheduledIso
+                  ? 'Missed · Rescheduled +1h'
+                  : 'Missed · No +1h Retry'
                 : isSkipped
                   ? 'Skipped · Rescheduled +1h'
                   : session?.status === 'cancelled'
@@ -154,7 +161,9 @@ export default function FocusCompletedScreen() {
             </Text>
             <Text style={[Typography.body, styles.subCopy, { color: palette.textMuted }]}>
               {isMissed
-                ? 'The task due date was reached or its scheduled window ended unstarted. All alarms and +1h retries have been cancelled.'
+                ? rescheduledIso
+                  ? `Alarm went untouched for 3 minutes. Marked Missed and automatically scheduled a new attempt for ${rescheduledLabel}.`
+                  : 'The task due date was reached or its scheduled window ended unstarted. All alarms and +1h retries have been cancelled.'
                 : isSkipped
                   ? `Not marked completed. We automatically re-queued this task for ${rescheduledLabel} with a 5-min pre-session warning and auto-start alarm.`
                   : 'You protected dedicated time for what mattered most.'}
@@ -173,16 +182,28 @@ export default function FocusCompletedScreen() {
             </View>
           </View>
 
-          {isSkipped && !isMissed && rescheduledIso ? (
+          {(isSkipped || isMissed) && rescheduledIso ? (
             <View
               style={[
                 styles.rescheduleBanner,
-                { backgroundColor: palette.warningSoft, borderColor: palette.warning },
+                {
+                  backgroundColor: isMissed ? palette.dangerSoft : palette.warningSoft,
+                  borderColor: isMissed ? palette.danger : palette.warning,
+                },
               ]}
             >
-              <AppIcon name="bell" size={18} color={palette.warningText} />
+              <AppIcon
+                name="bell"
+                size={18}
+                color={isMissed ? palette.dangerText : palette.warningText}
+              />
               <View style={styles.resultCopy}>
-                <Text style={[Typography.bodySemiBold, { color: palette.warningText }]}>
+                <Text
+                  style={[
+                    Typography.bodySemiBold,
+                    { color: isMissed ? palette.dangerText : palette.warningText },
+                  ]}
+                >
                   Auto-rescheduled for {rescheduledLabel}
                 </Text>
                 <Text style={[Typography.small, { color: palette.textSecondary }]}>
@@ -239,7 +260,7 @@ export default function FocusCompletedScreen() {
           </Card>
 
           {/* Optional linked task status update (only offered when session actually completed) */}
-          {linkedTask && !isSkipped ? (
+          {linkedTask && !isSkipped && !isMissed ? (
             <Pressable
               onPress={() => void handleToggleLinkedTaskCompleted()}
               style={[
