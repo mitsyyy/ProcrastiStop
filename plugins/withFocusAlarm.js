@@ -650,15 +650,20 @@ function buildKotlinLiveCameraSource(packageName) {
   return `package ${packageName}
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -666,6 +671,8 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.modules.core.DeviceEventManagerModule
@@ -673,28 +680,254 @@ import com.facebook.react.uimanager.SimpleViewManager
 import com.facebook.react.uimanager.ThemedReactContext
 import com.facebook.react.uimanager.annotations.ReactProp
 import com.google.android.gms.tasks.Tasks
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.framework.image.MPImage
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.core.Delegate
+import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.label.ImageLabel
 import com.google.mlkit.vision.label.ImageLabeler
 import com.google.mlkit.vision.label.ImageLabeling
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
+import com.google.mlkit.vision.objects.DetectedObject
+import com.google.mlkit.vision.objects.ObjectDetection
+import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 /**
- * Native CameraX + Center-ROI Cropping + Parallel Offline Google ML Kit Image Labeling & OCR View.
- * - Throttled ~400ms (~2.5 FPS) continuous hands-free analysis (zero shutter sound, zero saved files)
- * - Strictly closes ImageProxy on every code path
- * - Properly disposes ML Kit detectors & unbinds CameraX in dispose() so repeated scans never fail
+ * Native CameraX + 4-Engine On-Device Vision Pipeline:
+ * 1) Full-Frame + Guide-ROI MediaPipe EfficientDet-Lite2 3D Object Detector (statically pinned
+ *    DirectByteBuffer under engineLock so GC/re-mounts never drop or crash detections)
+ * 2) ML Kit Physical Object Detector + 3D Spine/Edge Geometry Analyzer
+ * 3) Dual-Scope ML Kit Image Labeler (inner core + guide ROI) with automatic outer-margin
+ *    bedsheet/cloth de-pollution
+ * 4) Google Play Services out-of-process Text Structure Analyzer (zero native .so symbol clash)
+ *
+ * Zero saved files (imagePath: null); all Bitmaps, MPImages, and ImageProxies closed cleanly.
  */
 class FocusLiveCameraView(
   private val reactContext: ThemedReactContext
 ) : FrameLayout(reactContext) {
+
+  data class BoxDetectionInfo(
+    val category: String,
+    val score: Double,
+    val aspectRatio: Double,
+    val areaRatio: Double,
+    val spineStructureScore: Double,
+    val source: String,
+    val rect: Rect
+  )
+
+  companion object {
+    private const val MODEL_ASSET_NAME = "efficientdet_lite2.tflite"
+
+    private val OUTER_MARGIN_CLOTH_LABELS = setOf(
+      "jeans",
+      "denim",
+      "trousers",
+      "pants",
+      "tire",
+      "wheel",
+      "automotive tire",
+      "pillow",
+      "cushion",
+      "textile",
+      "wool",
+      "bedding",
+      "bed",
+      "bedsheet",
+      "linens",
+      "linen",
+      "blanket",
+      "duvet",
+      "quilt",
+      "mattress",
+      "fabric",
+      "cloth",
+      "clothing",
+      "apparel",
+      "cotton",
+      "curtain",
+      "carpet",
+      "rug",
+      "towel"
+    )
+
+    // Pinned static reference so GC never frees the direct ByteBuffer
+    @Volatile private var pinnedModelDirectBuffer: ByteBuffer? = null
+
+    // Process-wide synchronized vision engines: initialized once on background thread, never
+    // destroyed mid-frame on view re-mounts (prevents C++ MediaPipe SIGSEGV use-after-free).
+    private val engineLock = Any()
+    @Volatile private var sharedMediaPipeDetector: ObjectDetector? = null
+    @Volatile private var sharedMlkitObjDetector: com.google.mlkit.vision.objects.ObjectDetector? = null
+    @Volatile private var sharedImageLabeler: ImageLabeler? = null
+    @Volatile private var sharedTextRecognizer: TextRecognizer? = null
+    @Volatile private var mediaPipeInitAttempted: Boolean = false
+
+    fun getPinnedModelDirectBuffer(context: Context): ByteBuffer? {
+      pinnedModelDirectBuffer?.let { return it }
+      synchronized(engineLock) {
+        pinnedModelDirectBuffer?.let { return it }
+        return try {
+          val bytes = context.applicationContext.assets.open(MODEL_ASSET_NAME).use { it.readBytes() }
+          val direct = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).apply {
+            put(bytes)
+            rewind()
+          }
+          pinnedModelDirectBuffer = direct
+          direct
+        } catch (t: Throwable) {
+          Log.e("FocusLiveCameraView", "Unable to load \$MODEL_ASSET_NAME: \${t.message}")
+          null
+        }
+      }
+    }
+
+    fun ensureSharedEngines(context: Context) {
+      val appCtx = context.applicationContext
+      synchronized(engineLock) {
+        if (sharedImageLabeler == null) {
+          try {
+            val labelOpts = ImageLabelerOptions.Builder()
+              .setConfidenceThreshold(0.36f)
+              .build()
+            sharedImageLabeler = ImageLabeling.getClient(labelOpts)
+          } catch (t: Throwable) {
+            Log.e("FocusLiveCameraView", "ImageLabeler init skipped: \${t.message}")
+          }
+        }
+        if (sharedMlkitObjDetector == null) {
+          try {
+            val objOpts = ObjectDetectorOptions.Builder()
+              .setDetectorMode(ObjectDetectorOptions.SINGLE_IMAGE_MODE)
+              .enableMultipleObjects()
+              .enableClassification()
+              .build()
+            sharedMlkitObjDetector = ObjectDetection.getClient(objOpts)
+          } catch (t: Throwable) {
+            Log.e("FocusLiveCameraView", "MLKit ObjectDetector init skipped: \${t.message}")
+          }
+        }
+        if (sharedTextRecognizer == null) {
+          try {
+            sharedTextRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+          } catch (t: Throwable) {
+            Log.e("FocusLiveCameraView", "Play Services TextRecognizer init skipped: \${t.message}")
+          }
+        }
+        if (sharedMediaPipeDetector == null && !mediaPipeInitAttempted) {
+          mediaPipeInitAttempted = true
+          try {
+            val pinnedBuf = getPinnedModelDirectBuffer(appCtx)
+            if (pinnedBuf != null) {
+              val dupBuf = pinnedBuf.duplicate().order(ByteOrder.nativeOrder()).apply { rewind() }
+              val baseOpts = BaseOptions.builder()
+                .setDelegate(Delegate.CPU)
+                .setModelAssetBuffer(dupBuf)
+                .build()
+              val mpOpts = ObjectDetector.ObjectDetectorOptions.builder()
+                .setBaseOptions(baseOpts)
+                .setRunningMode(RunningMode.IMAGE)
+                .setMaxResults(8)
+                .setScoreThreshold(0.22f)
+                .build()
+              sharedMediaPipeDetector = ObjectDetector.createFromOptions(appCtx, mpOpts)
+            }
+          } catch (t: Throwable) {
+            Log.e("FocusLiveCameraView", "MediaPipe EfficientDet-Lite2 init skipped: \${t.message}")
+          }
+        }
+      }
+    }
+
+    fun intersectionArea(a: Rect, b: Rect): Double {
+      val left = max(a.left, b.left)
+      val top = max(a.top, b.top)
+      val right = min(a.right, b.right)
+      val bottom = min(a.bottom, b.bottom)
+      if (right <= left || bottom <= top) return 0.0
+      return (right - left).toDouble() * (bottom - top).toDouble()
+    }
+
+    /**
+     * Evaluates physical 3D spine/cover boundary continuity along the detected object's bounding
+     * box edges and spine column so rigid physical books/laptops/keyboards score high while
+     * amorphous pillows/wrinkled bedsheets score low.
+     */
+    fun compute3DSpineAndCoverScore(bitmap: Bitmap, box: Rect): Double {
+      val bw = box.width()
+      val bh = box.height()
+      if (bw < 24 || bh < 24) return 0.2
+
+      val samples = 24
+      var edgeHits = 0
+      var totalChecks = 0
+
+      fun luma(x: Int, y: Int): Int {
+        val cx = x.coerceIn(0, bitmap.width - 1)
+        val cy = y.coerceIn(0, bitmap.height - 1)
+        val px = bitmap.getPixel(cx, cy)
+        return (Color.red(px) * 299 + Color.green(px) * 587 + Color.blue(px) * 114) / 1000
+      }
+
+      val stepX = (bw / samples).coerceAtLeast(1)
+      val stepY = (bh / samples).coerceAtLeast(1)
+      val delta = (minOf(bw, bh) * 0.04f).toInt().coerceIn(2, 10)
+
+      // Top & bottom straight cover boundaries
+      var x = box.left + stepX
+      while (x < box.right - stepX) {
+        val topDiff = abs(luma(x, box.top + delta) - luma(x, box.top - delta))
+        val botDiff = abs(luma(x, box.bottom - delta) - luma(x, box.bottom + delta))
+        if (topDiff >= 12) edgeHits++
+        if (botDiff >= 12) edgeHits++
+        totalChecks += 2
+        x += stepX
+      }
+
+      // Left spine, right fore-edge & inner spine groove contrast
+      val spineInnerX = (box.left + (bw * 0.08f).toInt()).coerceIn(0, bitmap.width - 1)
+      val coverMidX = (box.left + (bw * 0.22f).toInt()).coerceIn(0, bitmap.width - 1)
+      var spineGrooveHits = 0
+      var spineChecks = 0
+
+      var y = box.top + stepY
+      while (y < box.bottom - stepY) {
+        val leftDiff = abs(luma(box.left + delta, y) - luma(box.left - delta, y))
+        val rightDiff = abs(luma(box.right - delta, y) - luma(box.right + delta, y))
+        if (leftDiff >= 12) edgeHits++
+        if (rightDiff >= 12) edgeHits++
+        totalChecks += 2
+
+        val grooveDiff = abs(luma(spineInnerX, y) - luma(coverMidX, y))
+        if (grooveDiff >= 10) spineGrooveHits++
+        spineChecks++
+        y += stepY
+      }
+
+      val boundaryRatio = if (totalChecks > 0) edgeHits.toDouble() / totalChecks.toDouble() else 0.4
+      val spineRatio = if (spineChecks > 0) spineGrooveHits.toDouble() / spineChecks.toDouble() else 0.3
+      // If object fills almost the entire guide box cleanly, edges sit near crop border: grant solid floor
+      val fillsBoxBonus = if (bw >= bitmap.width * 0.72 && bh >= bitmap.height * 0.72) 0.28 else 0.0
+      return (boundaryRatio * 0.65 + spineRatio * 0.35 + fillsBoxBonus).coerceIn(0.15, 0.98)
+    }
+  }
 
   private val previewView: PreviewView = PreviewView(reactContext).apply {
     layoutParams = LayoutParams(
@@ -708,22 +941,46 @@ class FocusLiveCameraView(
   private val mainHandler = Handler(Looper.getMainLooper())
   private var analysisExecutor: ExecutorService? = null
   private var cameraProvider: ProcessCameraProvider? = null
-  private var imageLabeler: ImageLabeler? = null
-  private var textRecognizer: TextRecognizer? = null
+  private var boundCamera: Camera? = null
+  private var boundPreview: Preview? = null
+  private var boundAnalysis: ImageAnalysis? = null
+  private var observedLifecycleOwner: LifecycleOwner? = null
+  private var lifecycleObserver: LifecycleEventObserver? = null
 
   private val isProcessing = AtomicBoolean(false)
   @Volatile private var isDisposed = false
   @Volatile private var isActive = true
   @Volatile private var lensFacing: String = "back"
   @Volatile private var targetItem: String = "book"
+  @Volatile private var torchEnabled = false
+  @Volatile private var pendingBindOnLayout = false
   @Volatile private var lastAnalyzedAtMs: Long = 0L
 
-  private val measureAndLayoutRunnable = Runnable {
-    measure(
-      MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
-      MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY)
+  private fun layoutPreviewToBounds(w: Int, h: Int) {
+    if (w <= 0 || h <= 0) return
+    previewView.measure(
+      MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+      MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY)
     )
-    layout(left, top, right, bottom)
+    previewView.layout(0, 0, w, h)
+  }
+
+  private val measureAndLayoutRunnable = Runnable {
+    if (width > 0 && height > 0) {
+      measure(
+        MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+        MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY)
+      )
+      layout(left, top, right, bottom)
+      layoutPreviewToBounds(width, height)
+    }
+  }
+
+  private val deferredBindRunnable = Runnable {
+    if (!isDisposed && isAttachedToWindow && pendingBindOnLayout && width > 0 && height > 0) {
+      pendingBindOnLayout = false
+      bindCameraUseCases()
+    }
   }
 
   init {
@@ -735,9 +992,49 @@ class FocusLiveCameraView(
     post(measureAndLayoutRunnable)
   }
 
+  override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    val w = MeasureSpec.getSize(widthMeasureSpec)
+    val h = MeasureSpec.getSize(heightMeasureSpec)
+    if (w > 0 && h > 0) {
+      previewView.measure(
+        MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+        MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY)
+      )
+    }
+  }
+
+  override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+    super.onLayout(changed, left, top, right, bottom)
+    layoutPreviewToBounds(right - left, bottom - top)
+  }
+
+  override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+    super.onSizeChanged(w, h, oldw, oldh)
+    if (w > 0 && h > 0) {
+      layoutPreviewToBounds(w, h)
+      if ((pendingBindOnLayout || oldw <= 0 || oldh <= 0) && isAttachedToWindow && !isDisposed) {
+        pendingBindOnLayout = false
+        mainHandler.removeCallbacks(deferredBindRunnable)
+        mainHandler.post {
+          if (!isAttachedToWindow || isDisposed) return@post
+          if (cameraProvider != null) {
+            bindCameraUseCases()
+          } else {
+            startCameraPipeline()
+          }
+        }
+      }
+    }
+  }
+
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
     isDisposed = false
+    attachLifecycleObserver()
+    if (width > 0 && height > 0) {
+      layoutPreviewToBounds(width, height)
+    }
     startCameraPipeline()
   }
 
@@ -746,10 +1043,56 @@ class FocusLiveCameraView(
     dispose()
   }
 
+  private fun attachLifecycleObserver() {
+    detachLifecycleObserver()
+    val owner = reactContext.currentActivity as? LifecycleOwner ?: return
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME && isAttachedToWindow && !isDisposed) {
+        mainHandler.post {
+          if (!isAttachedToWindow || isDisposed) return@post
+          if (width > 0 && height > 0) {
+            layoutPreviewToBounds(width, height)
+          }
+          if (boundCamera == null) {
+            if (cameraProvider != null) {
+              bindCameraUseCases()
+            } else {
+              startCameraPipeline()
+            }
+          } else {
+            applyTorchState()
+          }
+        }
+      }
+    }
+    try {
+      owner.lifecycle.addObserver(observer)
+      observedLifecycleOwner = owner
+      lifecycleObserver = observer
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun detachLifecycleObserver() {
+    val owner = observedLifecycleOwner
+    val observer = lifecycleObserver
+    if (owner != null && observer != null) {
+      try {
+        owner.lifecycle.removeObserver(observer)
+      } catch (_: Exception) {
+      }
+    }
+    observedLifecycleOwner = null
+    lifecycleObserver = null
+  }
+
   fun setFacing(nextFacing: String?) {
     val clean = if (nextFacing == "front") "front" else "back"
     if (clean != lensFacing) {
       lensFacing = clean
+      if (clean == "front") {
+        torchEnabled = false
+      }
       if (isAttachedToWindow && !isDisposed) {
         bindCameraUseCases()
       }
@@ -765,16 +1108,26 @@ class FocusLiveCameraView(
     targetItem = clean
   }
 
-  private fun ensureDetectors() {
-    if (imageLabeler == null) {
-      val labelOpts = ImageLabelerOptions.Builder()
-        .setConfidenceThreshold(0.42f)
-        .build()
-      imageLabeler = ImageLabeling.getClient(labelOpts)
+  fun setTorchEnabled(enabled: Boolean) {
+    torchEnabled = enabled
+    mainHandler.post {
+      if (!isDisposed) {
+        applyTorchState()
+      }
     }
-    if (textRecognizer == null) {
-      textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+  }
+
+  private fun applyTorchState() {
+    val camera = boundCamera ?: return
+    try {
+      val shouldEnable = torchEnabled && lensFacing == "back" && camera.cameraInfo.hasFlashUnit()
+      camera.cameraControl.enableTorch(shouldEnable)
+    } catch (e: Exception) {
+      Log.w("FocusLiveCameraView", "Torch update skipped: \${e.message}")
     }
+  }
+
+  private fun ensureExecutor() {
     if (analysisExecutor == null || analysisExecutor?.isShutdown == true) {
       analysisExecutor = Executors.newSingleThreadExecutor()
     }
@@ -790,7 +1143,7 @@ class FocusLiveCameraView(
       return
     }
 
-    ensureDetectors()
+    ensureExecutor()
     val providerFuture = ProcessCameraProvider.getInstance(reactContext)
     providerFuture.addListener(
       {
@@ -798,19 +1151,51 @@ class FocusLiveCameraView(
         try {
           cameraProvider = providerFuture.get()
           bindCameraUseCases()
-        } catch (e: Exception) {
-          Log.e("FocusLiveCameraView", "Failed to initialize CameraX: \${e.message}", e)
-          emitStatus(false, e.message ?: "Unable to initialize live camera.")
+        } catch (t: Throwable) {
+          Log.e("FocusLiveCameraView", "Failed to initialize CameraX: \${t.message}")
+          emitStatus(false, t.message ?: "Unable to initialize live camera.")
         }
       },
       ContextCompat.getMainExecutor(reactContext)
     )
   }
 
+  private fun unbindOwnUseCases() {
+    val provider = cameraProvider
+    val preview = boundPreview
+    val analysis = boundAnalysis
+    if (provider != null) {
+      try {
+        if (preview != null && analysis != null) {
+          provider.unbind(preview, analysis)
+        } else if (preview != null) {
+          provider.unbind(preview)
+        } else if (analysis != null) {
+          provider.unbind(analysis)
+        }
+      } catch (_: Exception) {
+      }
+    }
+    boundCamera = null
+    boundPreview = null
+    boundAnalysis = null
+  }
+
   private fun bindCameraUseCases() {
     val provider = cameraProvider ?: return
     val lifecycleOwner = reactContext.currentActivity as? LifecycleOwner ?: return
-    ensureDetectors()
+    if (isDisposed || !isAttachedToWindow) return
+
+    if (width <= 0 || height <= 0) {
+      pendingBindOnLayout = true
+      mainHandler.removeCallbacks(deferredBindRunnable)
+      mainHandler.postDelayed(deferredBindRunnable, 160L)
+      return
+    }
+
+    pendingBindOnLayout = false
+    layoutPreviewToBounds(width, height)
+    ensureExecutor()
     val executor = analysisExecutor ?: return
 
     try {
@@ -835,13 +1220,25 @@ class FocusLiveCameraView(
         CameraSelector.DEFAULT_BACK_CAMERA
       }
 
-      provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+      val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+      boundCamera = camera
+      boundPreview = preview
+      boundAnalysis = analysis
+      applyTorchState()
       post(measureAndLayoutRunnable)
       emitStatus(true, null)
-    } catch (e: Exception) {
-      Log.e("FocusLiveCameraView", "CameraX bindToLifecycle failed: \${e.message}", e)
-      emitStatus(false, e.message ?: "Unable to start live camera stream.")
+    } catch (t: Throwable) {
+      Log.e("FocusLiveCameraView", "CameraX bindToLifecycle failed: \${t.message}")
+      emitStatus(false, t.message ?: "Unable to start live camera stream.")
     }
+  }
+
+  private fun clampRect(rectF: RectF, maxW: Int, maxH: Int): Rect {
+    val l = rectF.left.toInt().coerceIn(0, maxW - 1)
+    val t = rectF.top.toInt().coerceIn(0, maxH - 1)
+    val r = rectF.right.toInt().coerceIn(l + 1, maxW)
+    val b = rectF.bottom.toInt().coerceIn(t + 1, maxH)
+    return Rect(l, t, r, b)
   }
 
   private fun analyzeFrameSafely(imageProxy: ImageProxy) {
@@ -849,26 +1246,30 @@ class FocusLiveCameraView(
     if (
       isDisposed ||
       !isActive ||
-      nowMs - lastAnalyzedAtMs < 380L ||
+      nowMs - lastAnalyzedAtMs < 300L ||
       !isProcessing.compareAndSet(false, true)
     ) {
       try {
         imageProxy.close()
-      } catch (_: Exception) {
+      } catch (_: Throwable) {
       }
       return
     }
 
     lastAnalyzedAtMs = nowMs
     val currentTarget = targetItem
+    var uprightRef: Bitmap? = null
     var roiBitmap: Bitmap? = null
+    var coreBitmap: Bitmap? = null
+    var fullMpImage: MPImage? = null
+    var roiMpImage: MPImage? = null
 
     try {
-      val labeler = imageLabeler
-      val ocr = textRecognizer
-      if (labeler == null || ocr == null || isDisposed) {
-        isProcessing.set(false)
-        imageProxy.close()
+      ensureSharedEngines(reactContext)
+      val labeler = sharedImageLabeler
+      val objDetector = sharedMlkitObjDetector
+      val ocrRecognizer = sharedTextRecognizer
+      if (labeler == null || isDisposed) {
         return
       }
 
@@ -890,93 +1291,338 @@ class FocusLiveCameraView(
       } else {
         rawBitmap
       }
+      uprightRef = uprightBitmap
 
-      // Strictly crop to the center guide-box Region of Interest (68% width x 64% height)
-      // Excludes patterned bedsheets, clothes, and background fabrics outside the viewfinder box.
-      val cropW = (uprightBitmap.width * 0.68f).toInt().coerceAtLeast(64).coerceAtMost(uprightBitmap.width)
-      val cropH = (uprightBitmap.height * 0.64f).toInt().coerceAtLeast(64).coerceAtMost(uprightBitmap.height)
+      // Center guide-box region (78% width x 74% height)
+      val cropW = (uprightBitmap.width * 0.78f).toInt().coerceAtLeast(64).coerceAtMost(uprightBitmap.width)
+      val cropH = (uprightBitmap.height * 0.74f).toInt().coerceAtLeast(64).coerceAtMost(uprightBitmap.height)
       val cropLeft = ((uprightBitmap.width - cropW) / 2).coerceAtLeast(0)
       val cropTop = ((uprightBitmap.height - cropH) / 2).coerceAtLeast(0)
+      val guideRect = Rect(cropLeft, cropTop, cropLeft + cropW, cropTop + cropH)
+      val guideArea = (cropW * cropH).toDouble().coerceAtLeast(1.0)
 
+      val collectedDetections = mutableListOf<BoxDetectionInfo>()
+
+      // 1A. Full-frame MediaPipe EfficientDet-Lite2 synchronized under engineLock
+      synchronized(engineLock) {
+        val mpDetector = sharedMediaPipeDetector
+        if (mpDetector != null && !isDisposed) {
+          try {
+            val builtFullMp = BitmapImageBuilder(uprightBitmap).build()
+            fullMpImage = builtFullMp
+            val fullRes = mpDetector.detect(builtFullMp)
+            for (det in fullRes.detections()) {
+              val cats = det.categories()
+              if (cats.isNullOrEmpty()) continue
+              val topCat = cats[0]
+              val catName = (topCat.categoryName() ?: topCat.displayName() ?: "").trim().lowercase()
+              if (catName.isEmpty()) continue
+              val fullRect = clampRect(det.boundingBox(), uprightBitmap.width, uprightBitmap.height)
+              val bw = fullRect.width().toDouble().coerceAtLeast(1.0)
+              val bh = fullRect.height().toDouble().coerceAtLeast(1.0)
+              val boxArea = bw * bh
+              val overlap = intersectionArea(fullRect, guideRect)
+              if (overlap / boxArea < 0.28 && overlap / guideArea < 0.18) continue
+
+              val spineScore = compute3DSpineAndCoverScore(uprightBitmap, fullRect)
+              val mappedRect = Rect(
+                (fullRect.left - cropLeft).coerceIn(0, cropW - 1),
+                (fullRect.top - cropTop).coerceIn(0, cropH - 1),
+                (fullRect.right - cropLeft).coerceIn(1, cropW),
+                (fullRect.bottom - cropTop).coerceIn(1, cropH)
+              )
+              collectedDetections.add(
+                BoxDetectionInfo(
+                  category = catName,
+                  score = topCat.score().toDouble(),
+                  aspectRatio = bw / bh,
+                  areaRatio = (overlap / guideArea).coerceIn(0.03, 0.98),
+                  spineStructureScore = spineScore,
+                  source = "mediapipe_3d",
+                  rect = mappedRect
+                )
+              )
+            }
+          } catch (t: Throwable) {
+            Log.w("FocusLiveCameraView", "MediaPipe full-frame detect skipped: \${t.message}")
+          } finally {
+            try {
+              fullMpImage?.close()
+            } catch (_: Throwable) {
+            }
+            fullMpImage = null
+          }
+        }
+      }
+
+      // Crop guide ROI bitmap and release full frame immediately
       val cropped = Bitmap.createBitmap(uprightBitmap, cropLeft, cropTop, cropW, cropH)
       roiBitmap = cropped
       if (cropped !== uprightBitmap) {
         uprightBitmap.recycle()
       }
+      uprightRef = null
 
-      val inputImage = InputImage.fromBitmap(cropped, 0)
-      val labelTask = labeler.process(inputImage)
-      val ocrTask = ocr.process(inputImage)
-
-      Tasks.whenAllComplete(labelTask, ocrTask).addOnCompleteListener {
-        try {
-          if (!isDisposed && isActive) {
-            val labelsList: List<ImageLabel> =
-              if (labelTask.isSuccessful) labelTask.result ?: emptyList() else emptyList()
-            val ocrResult: Text? = if (ocrTask.isSuccessful) ocrTask.result else null
-            val rawOcr = ocrResult?.text ?: ""
-            val normalizedOcr = rawOcr.replace(Regex("\\\\s+"), " ").trim()
-            val alphaNumCount = normalizedOcr.count { it.isLetterOrDigit() }
-            val wordCount = normalizedOcr
-              .split(" ")
-              .count { token -> token.count { it.isLetterOrDigit() } >= 2 }
-
-            emitFrameResult(
-              target = currentTarget,
-              labels = labelsList,
-              ocrText = normalizedOcr.take(120),
-              ocrWordCount = wordCount,
-              ocrCharCount = alphaNumCount
-            )
-          }
-        } catch (e: Exception) {
-          Log.w("FocusLiveCameraView", "Emit frame result skipped: \${e.message}")
-        } finally {
-          try {
-            if (!cropped.isRecycled) cropped.recycle()
-          } catch (_: Exception) {
-          }
-          isProcessing.set(false)
-          try {
-            imageProxy.close()
-          } catch (_: Exception) {
+      // 1B. ROI pass when full-frame had no strong detection
+      val hasStrongFullDet = collectedDetections.any { it.score >= 0.40 }
+      if (!hasStrongFullDet && !isDisposed) {
+        synchronized(engineLock) {
+          val mpDetector = sharedMediaPipeDetector
+          if (mpDetector != null && !isDisposed) {
+            try {
+              val builtRoiMp = BitmapImageBuilder(cropped).build()
+              roiMpImage = builtRoiMp
+              val roiRes = mpDetector.detect(builtRoiMp)
+              for (det in roiRes.detections()) {
+                val cats = det.categories()
+                if (cats.isNullOrEmpty()) continue
+                val topCat = cats[0]
+                val catName = (topCat.categoryName() ?: topCat.displayName() ?: "").trim().lowercase()
+                if (catName.isEmpty()) continue
+                val rect = clampRect(det.boundingBox(), cropped.width, cropped.height)
+                val bw = rect.width().toDouble().coerceAtLeast(1.0)
+                val bh = rect.height().toDouble().coerceAtLeast(1.0)
+                val spineScore = compute3DSpineAndCoverScore(cropped, rect)
+                collectedDetections.add(
+                  BoxDetectionInfo(
+                    category = catName,
+                    score = topCat.score().toDouble(),
+                    aspectRatio = bw / bh,
+                    areaRatio = ((bw * bh) / guideArea).coerceIn(0.02, 0.98),
+                    spineStructureScore = spineScore,
+                    source = "mediapipe_3d",
+                    rect = rect
+                  )
+                )
+              }
+            } catch (t: Throwable) {
+              Log.w("FocusLiveCameraView", "MediaPipe ROI detect skipped: \${t.message}")
+            } finally {
+              try {
+                roiMpImage?.close()
+              } catch (_: Throwable) {
+              }
+              roiMpImage = null
+            }
           }
         }
       }
-    } catch (e: Exception) {
-      Log.w("FocusLiveCameraView", "Frame analysis error: \${e.message}")
+
+      // 2. Build inner core crop so outer bedsheet borders never pollute object labels
+      val bestPrimaryBox = collectedDetections
+        .filter { it.areaRatio >= 0.10 }
+        .maxByOrNull { it.score }
+        ?.rect
+
+      val innerCrop: Bitmap = if (bestPrimaryBox != null && bestPrimaryBox.width() >= 56 && bestPrimaryBox.height() >= 56) {
+        Bitmap.createBitmap(
+          cropped,
+          bestPrimaryBox.left,
+          bestPrimaryBox.top,
+          bestPrimaryBox.width(),
+          bestPrimaryBox.height()
+        )
+      } else {
+        val coreW = (cropped.width * 0.68f).toInt().coerceAtLeast(48).coerceAtMost(cropped.width)
+        val coreH = (cropped.height * 0.66f).toInt().coerceAtLeast(48).coerceAtMost(cropped.height)
+        val coreL = ((cropped.width - coreW) / 2).coerceAtLeast(0)
+        val coreT = ((cropped.height - coreH) / 2).coerceAtLeast(0)
+        Bitmap.createBitmap(cropped, coreL, coreT, coreW, coreH)
+      }
+      coreBitmap = innerCrop
+
+      // 3. Run ML Kit tasks SEQUENTIALLY on analysisExecutor before recycling Bitmaps
+      //    (never invoke concurrent .process() calls on the same ImageLabeler or recycle early!)
+      val roiInputImage = InputImage.fromBitmap(cropped, 0)
+      val coreInputImage = InputImage.fromBitmap(innerCrop, 0)
+
+      if (objDetector != null && !isDisposed) {
+        try {
+          val mlObjs = Tasks.await(objDetector.process(roiInputImage), 500L, TimeUnit.MILLISECONDS) ?: emptyList()
+          for (obj in mlObjs) {
+            val b = obj.boundingBox
+            val clamped = Rect(
+              b.left.coerceIn(0, cropped.width - 1),
+              b.top.coerceIn(0, cropped.height - 1),
+              b.right.coerceIn(1, cropped.width),
+              b.bottom.coerceIn(1, cropped.height)
+            )
+            if (clamped.width() < 24 || clamped.height() < 24) continue
+            val bw = clamped.width().toDouble()
+            val bh = clamped.height().toDouble()
+            val coarseLabel = obj.labels.firstOrNull()
+            val spineScore = compute3DSpineAndCoverScore(cropped, clamped)
+            collectedDetections.add(
+              BoxDetectionInfo(
+                category = coarseLabel?.text?.trim()?.lowercase() ?: "object",
+                score = (coarseLabel?.confidence ?: 0.58f).toDouble(),
+                aspectRatio = bw / bh,
+                areaRatio = ((bw * bh) / guideArea).coerceIn(0.02, 0.98),
+                spineStructureScore = spineScore,
+                source = "mlkit_box",
+                rect = clamped
+              )
+            )
+          }
+        } catch (_: Throwable) {
+        }
+      }
+
+      val coreLabels: List<ImageLabel> = try {
+        if (!isDisposed) Tasks.await(labeler.process(coreInputImage), 500L, TimeUnit.MILLISECONDS) ?: emptyList()
+        else emptyList()
+      } catch (_: Throwable) {
+        emptyList()
+      }
+
+      val roiLabels: List<ImageLabel> = try {
+        if (!isDisposed) Tasks.await(labeler.process(roiInputImage), 500L, TimeUnit.MILLISECONDS) ?: emptyList()
+        else emptyList()
+      } catch (_: Throwable) {
+        emptyList()
+      }
+
+      val coreConfByText = HashMap<String, Float>()
+      for (cl in coreLabels) {
+        val key = cl.text.trim().lowercase()
+        coreConfByText[key] = max(coreConfByText[key] ?: 0f, cl.confidence)
+      }
+
+      val mergedMap = LinkedHashMap<String, Pair<String, Float>>()
+      for (cl in coreLabels) {
+        val key = cl.text.trim().lowercase()
+        if (key.isEmpty()) continue
+        val prev = mergedMap[key]
+        if (prev == null || cl.confidence > prev.second) {
+          mergedMap[key] = Pair(cl.text, cl.confidence)
+        }
+      }
+      for (rl in roiLabels) {
+        val key = rl.text.trim().lowercase()
+        if (key.isEmpty()) continue
+        if (OUTER_MARGIN_CLOTH_LABELS.contains(key) && (coreConfByText[key] ?: 0f) < 0.48f) {
+          continue
+        }
+        val prev = mergedMap[key]
+        if (prev == null || rl.confidence > prev.second) {
+          mergedMap[key] = Pair(rl.text, rl.confidence)
+        }
+      }
+      val mergedLabels = mergedMap.values.sortedByDescending { it.second }
+
+      // 4. Optional Play Services out-of-process OCR (degrades gracefully if module still warming up)
+      var rawOcr = ""
+      var ocrWords = 0
+      var ocrChars = 0
+      var ocrLines = 0
+      if (ocrRecognizer != null && !isDisposed) {
+        try {
+          val visionText: Text? = Tasks.await(ocrRecognizer.process(roiInputImage), 550L, TimeUnit.MILLISECONDS)
+          rawOcr = visionText?.text?.trim() ?: ""
+          var inWord = false
+          for (ch in rawOcr) {
+            if (ch.isWhitespace()) {
+              inWord = false
+            } else if (!inWord && ch.isLetterOrDigit()) {
+              ocrWords++
+              inWord = true
+            }
+          }
+          ocrChars = rawOcr.count { ch -> !ch.isWhitespace() }
+          if (visionText != null) {
+            for (block in visionText.textBlocks) {
+              ocrLines += block.lines.size
+            }
+          }
+        } catch (_: Throwable) {
+        }
+      }
+
+      if (!isDisposed && isActive) {
+        emitFrameResult(
+          target = currentTarget,
+          detections = collectedDetections,
+          labels = mergedLabels,
+          ocrText = rawOcr.take(240),
+          ocrWordCount = ocrWords,
+          ocrCharCount = ocrChars,
+          ocrLineCount = ocrLines
+        )
+      }
+    } catch (t: Throwable) {
+      Log.w("FocusLiveCameraView", "Frame analysis error: \${t.message}")
+    } finally {
       try {
-        roiBitmap?.recycle()
-      } catch (_: Exception) {
+        fullMpImage?.close()
+      } catch (_: Throwable) {
+      }
+      try {
+        roiMpImage?.close()
+      } catch (_: Throwable) {
+      }
+      try {
+        coreBitmap?.let { bmp ->
+          if (bmp !== roiBitmap && !bmp.isRecycled) bmp.recycle()
+        }
+      } catch (_: Throwable) {
+      }
+      try {
+        roiBitmap?.let { bmp ->
+          if (!bmp.isRecycled) bmp.recycle()
+        }
+      } catch (_: Throwable) {
+      }
+      try {
+        uprightRef?.let { bmp ->
+          if (!bmp.isRecycled) bmp.recycle()
+        }
+      } catch (_: Throwable) {
       }
       isProcessing.set(false)
       try {
         imageProxy.close()
-      } catch (_: Exception) {
+      } catch (_: Throwable) {
       }
     }
   }
 
   private fun emitFrameResult(
     target: String,
-    labels: List<ImageLabel>,
+    detections: List<BoxDetectionInfo>,
+    labels: List<Pair<String, Float>>,
     ocrText: String,
     ocrWordCount: Int,
-    ocrCharCount: Int
+    ocrCharCount: Int,
+    ocrLineCount: Int
   ) {
     val payload = Arguments.createMap().apply {
       putString("targetItem", target)
+
+      val detArr = Arguments.createArray()
+      for (d in detections) {
+        val dMap = Arguments.createMap()
+        dMap.putString("category", d.category)
+        dMap.putDouble("score", d.score)
+        dMap.putDouble("aspectRatio", d.aspectRatio)
+        dMap.putDouble("areaRatio", d.areaRatio)
+        dMap.putDouble("spineStructureScore", d.spineStructureScore)
+        dMap.putString("source", d.source)
+        detArr.pushMap(dMap)
+      }
+      putArray("detections", detArr)
+
       val arr = Arguments.createArray()
-      for (lbl in labels) {
+      for ((txt, conf) in labels) {
         val itemMap = Arguments.createMap()
-        itemMap.putString("text", lbl.text)
-        itemMap.putDouble("confidence", lbl.confidence.toDouble())
+        itemMap.putString("text", txt)
+        itemMap.putDouble("confidence", conf.toDouble())
         arr.pushMap(itemMap)
       }
       putArray("labels", arr)
       putString("ocrText", ocrText)
       putInt("ocrWordCount", ocrWordCount)
       putInt("ocrCharCount", ocrCharCount)
+      putInt("ocrLineCount", ocrLineCount)
       putDouble("timestampMs", System.currentTimeMillis().toDouble())
     }
 
@@ -1011,25 +1657,19 @@ class FocusLiveCameraView(
     if (isDisposed) return
     isDisposed = true
     isActive = false
+    pendingBindOnLayout = false
+    torchEnabled = false
+    detachLifecycleObserver()
     mainHandler.removeCallbacksAndMessages(null)
     try {
-      cameraProvider?.unbindAll()
-    } catch (_: Exception) {
+      boundCamera?.cameraControl?.enableTorch(false)
+    } catch (_: Throwable) {
     }
+    unbindOwnUseCases()
     cameraProvider = null
     try {
-      imageLabeler?.close()
-    } catch (_: Exception) {
-    }
-    imageLabeler = null
-    try {
-      textRecognizer?.close()
-    } catch (_: Exception) {
-    }
-    textRecognizer = null
-    try {
-      analysisExecutor?.shutdownNow()
-    } catch (_: Exception) {
+      analysisExecutor?.shutdown()
+    } catch (_: Throwable) {
     }
     analysisExecutor = null
     isProcessing.set(false)
@@ -1055,6 +1695,11 @@ class FocusLiveCameraViewManager : SimpleViewManager<FocusLiveCameraView>() {
   @ReactProp(name = "targetItem")
   fun setTargetItem(view: FocusLiveCameraView, targetItem: String?) {
     view.setTargetItem(targetItem)
+  }
+
+  @ReactProp(name = "torchEnabled", defaultBoolean = false)
+  fun setTorchEnabled(view: FocusLiveCameraView, torchEnabled: Boolean) {
+    view.setTorchEnabled(torchEnabled)
   }
 
   override fun onDropViewInstance(view: FocusLiveCameraView) {
