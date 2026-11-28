@@ -47,13 +47,9 @@ import expo.modules.notifications.service.delegates.ExpoPresentationDelegate
 import expo.modules.notifications.service.interfaces.PresentationDelegate
 
 /**
- * High-priority extension of Expo's NotificationsService that elevates scheduled
- * auto-start focus alarms into:
- * 1) Native full-screen lock-screen alarm intents (CATEGORY_ALARM + WakeLock)
- * 2) Direct background Activity launch over other apps when SYSTEM_ALERT_WINDOW is granted
- *
- * Launches the Hands-Free AI Camera Checkpoint Gate FIRST so the user verifies their workspace item
- * to silence the alarm and unlock the focus countdown.
+ * High-priority extension of Expo's NotificationsService that intercepts auto-start focus alarms
+ * and launches the full-screen AI Camera Gate Activity DIRECTLY without posting a status-bar or
+ * heads-up banner notification ("Time to focus: ... Your ... alarm is ringing").
  */
 class FocusAlarmNotificationsService : NotificationsService() {
   override fun getPresentationDelegate(context: Context): PresentationDelegate =
@@ -61,44 +57,102 @@ class FocusAlarmNotificationsService : NotificationsService() {
 }
 
 class FocusAlarmPresentationDelegate(context: Context) : ExpoPresentationDelegate(context) {
+
+  private fun isAutoStartAlarm(notification: Notification): Boolean {
+    val data = notification.notificationRequest.content.body
+    return data?.optBoolean("fullScreenAlarm", false) == true ||
+      data?.optString("kind", "") == "auto_start"
+  }
+
+  private fun buildAlarmGateIntent(notification: Notification): Intent {
+    val data = notification.notificationRequest.content.body
+    val taskId = data?.optString("taskId", "") ?: ""
+    val deepLinkUri = Uri.Builder()
+      .scheme("${scheme}")
+      .authority("focus")
+      .appendPath("checkpoint")
+      .appendQueryParameter("mode", "gate")
+      .appendQueryParameter("alarm", "1")
+      .apply {
+        if (taskId.isNotEmpty()) appendQueryParameter("taskId", taskId)
+      }
+      .build()
+
+    return Intent(Intent.ACTION_VIEW, deepLinkUri).apply {
+      setPackage(context.packageName)
+      addFlags(
+        Intent.FLAG_ACTIVITY_NEW_TASK or
+          Intent.FLAG_ACTIVITY_CLEAR_TOP or
+          Intent.FLAG_ACTIVITY_SINGLE_TOP or
+          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+      )
+    }
+  }
+
+  private fun wakeScreenBriefly() {
+    val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+    try {
+      @Suppress("DEPRECATION")
+      val wakeLock = powerManager.newWakeLock(
+        PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+        "\${context.packageName}:FocusAlarmWakeLock"
+      )
+      wakeLock.acquire(8_000L)
+    } catch (wakeErr: Exception) {
+      Log.w("FocusAlarmService", "Screen wake lock skipped: \${wakeErr.message}")
+    }
+  }
+
+  override fun presentNotification(
+    notification: Notification,
+    behavior: NotificationBehaviorRecord?
+  ) {
+    if (!isAutoStartAlarm(notification)) {
+      super.presentNotification(notification, behavior)
+      return
+    }
+
+    // Never interrupt or post alarm banners while a focus session is already running
+    if (FocusSessionForegroundService.isSessionRunning) {
+      return
+    }
+
+    // Launch AI Camera Gate Activity directly with ZERO status-bar or heads-up banner notification
+    val launchIntent = buildAlarmGateIntent(notification)
+    wakeScreenBriefly()
+
+    Handler(Looper.getMainLooper()).post {
+      try {
+        context.startActivity(launchIntent)
+      } catch (launchErr: Exception) {
+        Log.w(
+          "FocusAlarmService",
+          "Direct alarm Activity launch blocked by OS; using ephemeral fullScreenIntent: \${launchErr.message}"
+        )
+        // Fallback only when OS blocks direct background startActivity (e.g. overlay not granted)
+        super.presentNotification(notification, behavior)
+        Handler(Looper.getMainLooper()).postDelayed({
+          try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+            nm?.cancel(notification.notificationRequest.identifier, 0)
+          } catch (_: Exception) {
+          }
+        }, 1200L)
+      }
+    }
+  }
+
   override suspend fun createNotification(
     notification: Notification,
     notificationBehavior: NotificationBehaviorRecord?
   ): android.app.Notification {
     val built = super.createNotification(notification, notificationBehavior)
-    val data = notification.notificationRequest.content.body
-    val isFullScreenAlarm =
-      data?.optBoolean("fullScreenAlarm", false) == true ||
-        data?.optString("kind", "") == "auto_start"
-
-    if (isFullScreenAlarm) {
+    if (isAutoStartAlarm(notification) && !FocusSessionForegroundService.isSessionRunning) {
       try {
-        val taskId = data?.optString("taskId", "") ?: ""
-        val deepLinkUri = Uri.Builder()
-          .scheme("${scheme}")
-          .authority("focus")
-          .appendPath("checkpoint")
-          .appendQueryParameter("mode", "gate")
-          .appendQueryParameter("alarm", "1")
-          .apply {
-            if (taskId.isNotEmpty()) appendQueryParameter("taskId", taskId)
-          }
-          .build()
-
-        val launchIntent = Intent(Intent.ACTION_VIEW, deepLinkUri).apply {
-          setPackage(context.packageName)
-          addFlags(
-            Intent.FLAG_ACTIVITY_NEW_TASK or
-              Intent.FLAG_ACTIVITY_CLEAR_TOP or
-              Intent.FLAG_ACTIVITY_SINGLE_TOP or
-              Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-          )
-        }
-
+        val launchIntent = buildAlarmGateIntent(notification)
         val pendingFlags =
           PendingIntent.FLAG_UPDATE_CURRENT or
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
-
         val requestCode = notification.notificationRequest.identifier.hashCode()
         val fullScreenPendingIntent = PendingIntent.getActivity(
           context,
@@ -106,41 +160,13 @@ class FocusAlarmPresentationDelegate(context: Context) : ExpoPresentationDelegat
           launchIntent,
           pendingFlags
         )
-
         built.category = android.app.Notification.CATEGORY_ALARM
         built.fullScreenIntent = fullScreenPendingIntent
         built.contentIntent = fullScreenPendingIntent
-
-        val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        if (powerManager != null) {
-          try {
-            @Suppress("DEPRECATION")
-            val wakeLock = powerManager.newWakeLock(
-              PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
-              "\${context.packageName}:FocusAlarmWakeLock"
-            )
-            wakeLock.acquire(8_000L)
-          } catch (wakeErr: Exception) {
-            Log.w("FocusAlarmService", "Screen wake lock skipped: \${wakeErr.message}")
-          }
-        }
-
-        val canDrawOverlays =
-          Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
-        if (canDrawOverlays) {
-          Handler(Looper.getMainLooper()).post {
-            try {
-              context.startActivity(launchIntent)
-            } catch (launchErr: Exception) {
-              Log.w("FocusAlarmService", "Direct overlay launch fell back to fullScreenIntent: \${launchErr.message}")
-            }
-          }
-        }
       } catch (e: Exception) {
-        Log.e("FocusAlarmService", "Unable to attach full-screen focus alarm intent: \${e.message}", e)
+        Log.e("FocusAlarmService", "Unable to attach fullScreenIntent: \${e.message}", e)
       }
     }
-
     return built
   }
 }
@@ -490,27 +516,23 @@ class FocusSessionForegroundService : Service() {
 function buildKotlinSwipeKillReceiverSource(packageName, scheme) {
   return `package ${packageName}
 
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.media.AudioAttributes
-import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
-import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 
 /**
- * Fires native rescheduled +55m pre-session warning and +60m full-screen AI Camera Gate alarm
- * triggered after the user swipe-killed ProcrastiStop during an active focus session.
+ * Fires native rescheduled +55m pre-session warning and +60m direct full-screen AI Camera Gate
+ * launch (with ZERO "Time to focus" status-bar/heads-up banner notification).
  */
 class SwipeKillAlarmReceiver : BroadcastReceiver() {
   companion object {
@@ -521,7 +543,7 @@ class SwipeKillAlarmReceiver : BroadcastReceiver() {
     const val KIND_AUTO_START = "auto_start"
   }
 
-  private fun ensureChannels(nm: NotificationManager) {
+  private fun ensureReminderChannel(nm: NotificationManager) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     if (nm.getNotificationChannel("procrastistop-reminders") == null) {
       nm.createNotificationChannel(
@@ -532,37 +554,19 @@ class SwipeKillAlarmReceiver : BroadcastReceiver() {
         )
       )
     }
-    if (nm.getNotificationChannel("procrastistop-alarms") == null) {
-      val alarmChannel = NotificationChannel(
-        "procrastistop-alarms",
-        "Focus Auto-Start Alarms",
-        NotificationManager.IMPORTANCE_HIGH
-      ).apply {
-        setSound(
-          RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
-          AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ALARM)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-        )
-        enableVibration(true)
-      }
-      nm.createNotificationChannel(alarmChannel)
-    }
   }
 
   override fun onReceive(context: Context, intent: Intent) {
     val kind = intent.getStringExtra(EXTRA_KIND) ?: return
     val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: ""
     val taskTitle = intent.getStringExtra(EXTRA_TASK_TITLE) ?: "Focus Session"
-    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    ensureChannels(nm)
-
-    val pendingFlags =
-      PendingIntent.FLAG_UPDATE_CURRENT or
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
 
     if (kind == KIND_PRE_WARNING) {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      ensureReminderChannel(nm)
+      val pendingFlags =
+        PendingIntent.FLAG_UPDATE_CURRENT or
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
       val openUri = Uri.parse("${scheme}://focus/setup" + if (taskId.isNotEmpty()) "?taskId=\$taskId" else "")
       val openIntent = Intent(Intent.ACTION_VIEW, openUri).apply {
         setPackage(context.packageName)
@@ -582,7 +586,11 @@ class SwipeKillAlarmReceiver : BroadcastReceiver() {
       return
     }
 
-    // Full-screen AI Camera Gate alarm wake-up
+    if (FocusSessionForegroundService.isSessionRunning) {
+      return
+    }
+
+    // Direct full-screen AI Camera Gate launch WITHOUT posting a notification tray banner
     val gateUri = Uri.Builder()
       .scheme("${scheme}")
       .authority("focus")
@@ -604,21 +612,6 @@ class SwipeKillAlarmReceiver : BroadcastReceiver() {
       )
     }
 
-    val fullScreenPi = PendingIntent.getActivity(context, 9202, launchIntent, pendingFlags)
-    val alarmNotif = NotificationCompat.Builder(context, "procrastistop-alarms")
-      .setSmallIcon(context.applicationInfo.icon)
-      .setContentTitle("Time to focus: \$taskTitle")
-      .setContentText("Hover over your workspace item to silence the alarm and restart your session.")
-      .setPriority(NotificationCompat.PRIORITY_MAX)
-      .setCategory(Notification.CATEGORY_ALARM)
-      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-      .setAutoCancel(true)
-      .setContentIntent(fullScreenPi)
-      .setFullScreenIntent(fullScreenPi, true)
-      .build()
-
-    nm.notify(9202, alarmNotif)
-
     try {
       val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
       @Suppress("DEPRECATION")
@@ -630,15 +623,11 @@ class SwipeKillAlarmReceiver : BroadcastReceiver() {
       Log.w("SwipeKillAlarmReceiver", "WakeLock skipped: \${e.message}")
     }
 
-    val canDrawOverlays =
-      Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
-    if (canDrawOverlays) {
-      Handler(Looper.getMainLooper()).post {
-        try {
-          context.startActivity(launchIntent)
-        } catch (e: Exception) {
-          Log.w("SwipeKillAlarmReceiver", "Direct overlay startActivity skipped: \${e.message}")
-        }
+    Handler(Looper.getMainLooper()).post {
+      try {
+        context.startActivity(launchIntent)
+      } catch (e: Exception) {
+        Log.w("SwipeKillAlarmReceiver", "Direct alarm Activity launch skipped: \${e.message}")
       }
     }
   }
