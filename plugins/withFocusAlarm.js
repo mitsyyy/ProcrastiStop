@@ -1735,6 +1735,201 @@ import java.io.File
 /**
  * Native Android OS permission bridge (Display Over Apps, Exact Alarms, Full-Screen Intents).
  */
+/**
+ * Coordinates Play-Protect-safe Home/Recents Foreground Re-Anchor Lock during the bounded
+ * automatic session alarm window (max 65s safety auto-expiry). Guarantees immediate release on
+ * object verification, explicit Skip, untouched-alarm timeout, or session end.
+ */
+object FocusExitLockController {
+  private const val MAX_ALARM_LOCK_DURATION_MS = 65_000L
+
+  @Volatile var isAlarmGateLockActive: Boolean = false
+  @Volatile var lockedTaskId: String = ""
+  @Volatile var lockedTargetItem: String = "book"
+  @Volatile var suppressUntilElapsedMs: Long = 0L
+  @Volatile var lockActivatedElapsedMs: Long = 0L
+  @Volatile var isMainActivityResumed: Boolean = false
+  @Volatile private var lifecycleRegistered: Boolean = false
+  private var currentActivityRef: WeakReference<Activity>? = null
+
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private var appContextRef: Context? = null
+
+  private val reanchorRunnable = object : Runnable {
+    override fun run() {
+      val ctx = appContextRef ?: return
+      if (!isAlarmGateLockActive) return
+      val nowElapsed = SystemClock.elapsedRealtime()
+      if (lockActivatedElapsedMs > 0L && nowElapsed - lockActivatedElapsedMs >= MAX_ALARM_LOCK_DURATION_MS) {
+        releaseLock(ctx)
+        return
+      }
+      if (!isMainActivityResumed && nowElapsed >= suppressUntilElapsedMs) {
+        bringAlarmGateToFront(ctx)
+      }
+      if (isAlarmGateLockActive) {
+        mainHandler.postDelayed(this, 420L)
+      }
+    }
+  }
+
+  fun ensureLifecycleRegistered(app: Application) {
+    appContextRef = app.applicationContext
+    if (lifecycleRegistered) return
+    synchronized(this) {
+      if (lifecycleRegistered) return
+      lifecycleRegistered = true
+      app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+          if (activity.javaClass.simpleName == "MainActivity") {
+            currentActivityRef = WeakReference(activity)
+          }
+        }
+
+        override fun onActivityStarted(activity: Activity) {}
+
+        override fun onActivityResumed(activity: Activity) {
+          if (activity.javaClass.simpleName == "MainActivity") {
+            currentActivityRef = WeakReference(activity)
+            isMainActivityResumed = true
+          }
+        }
+
+        override fun onActivityPaused(activity: Activity) {
+          if (activity.javaClass.simpleName == "MainActivity") {
+            isMainActivityResumed = false
+            onUserAttemptedLeave(activity.applicationContext)
+          }
+        }
+
+        override fun onActivityStopped(activity: Activity) {
+          if (activity.javaClass.simpleName == "MainActivity") {
+            isMainActivityResumed = false
+            onUserAttemptedLeave(activity.applicationContext)
+          }
+        }
+
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+
+        override fun onActivityDestroyed(activity: Activity) {}
+      })
+    }
+  }
+
+  fun onUserAttemptedLeave(context: Context) {
+    if (!isAlarmGateLockActive) return
+    if (SystemClock.elapsedRealtime() < suppressUntilElapsedMs) return
+    bringAlarmGateToFront(context)
+  }
+
+  private fun bringAlarmGateToFront(context: Context) {
+    if (!isAlarmGateLockActive) return
+    val canOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+    if (!canOverlay) return
+
+    val gateUri = Uri.Builder()
+      .scheme("${scheme}")
+      .authority("focus")
+      .appendPath("checkpoint")
+      .appendQueryParameter("mode", "gate")
+      .appendQueryParameter("alarm", "1")
+      .apply {
+        if (lockedTaskId.isNotEmpty()) appendQueryParameter("taskId", lockedTaskId)
+        if (lockedTargetItem.isNotEmpty()) appendQueryParameter("item", lockedTargetItem)
+      }
+      .build()
+
+    val intent = Intent(Intent.ACTION_VIEW, gateUri).apply {
+      setPackage(context.packageName)
+      addFlags(
+        Intent.FLAG_ACTIVITY_NEW_TASK or
+          Intent.FLAG_ACTIVITY_SINGLE_TOP or
+          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+          Intent.FLAG_ACTIVITY_NO_ANIMATION
+      )
+    }
+
+    mainHandler.post {
+      if (!isAlarmGateLockActive) return@post
+      try {
+        context.startActivity(intent)
+      } catch (e: Exception) {
+        Log.w("FocusExitLock", "Re-anchor startActivity skipped: \${e.message}")
+      }
+    }
+  }
+
+  fun activateLock(context: Context, activity: Activity?, taskId: String, targetItem: String) {
+    appContextRef = context.applicationContext
+    if (activity != null) {
+      currentActivityRef = WeakReference(activity)
+    }
+    lockedTaskId = taskId
+    lockedTargetItem = targetItem.ifEmpty { "book" }
+    lockActivatedElapsedMs = SystemClock.elapsedRealtime()
+    isAlarmGateLockActive = true
+
+    mainHandler.post {
+      if (!isAlarmGateLockActive) return@post
+      mainHandler.removeCallbacks(reanchorRunnable)
+      mainHandler.postDelayed(reanchorRunnable, 420L)
+    }
+  }
+
+  fun releaseLock(@Suppress("UNUSED_PARAMETER") context: Context?) {
+    isAlarmGateLockActive = false
+    lockActivatedElapsedMs = 0L
+    suppressUntilElapsedMs = 0L
+    mainHandler.removeCallbacks(reanchorRunnable)
+  }
+}
+
+class FocusExitLockModule(
+  private val reactContext: ReactApplicationContext
+) : ReactContextBaseJavaModule(reactContext) {
+
+  init {
+    val app = reactContext.applicationContext as? Application
+    if (app != null) {
+      FocusExitLockController.ensureLifecycleRegistered(app)
+    }
+  }
+
+  override fun getName(): String = "FocusExitLock"
+
+  @ReactMethod
+  fun enableAlarmExitLock(taskId: String, targetItem: String, promise: Promise) {
+    try {
+      FocusExitLockController.activateLock(
+        reactContext,
+        reactContext.currentActivity,
+        taskId,
+        targetItem
+      )
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.resolve(false)
+    }
+  }
+
+  @ReactMethod
+  fun disableAlarmExitLock(promise: Promise) {
+    try {
+      FocusExitLockController.releaseLock(reactContext)
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.resolve(false)
+    }
+  }
+
+  @ReactMethod
+  fun suppressExitLockTemporarily(durationMs: Double, promise: Promise) {
+    FocusExitLockController.suppressUntilElapsedMs =
+      SystemClock.elapsedRealtime() + durationMs.toLong().coerceAtLeast(1_000L)
+    promise.resolve(true)
+  }
+}
+
 class FocusOverlayPermissionModule(
   private val reactContext: ReactApplicationContext
 ) : ReactContextBaseJavaModule(reactContext) {
@@ -2128,6 +2323,7 @@ class FocusOverlayPermissionPackage : ReactPackage {
   override fun createNativeModules(reactContext: ReactApplicationContext): List<NativeModule> =
     listOf(
       FocusOverlayPermissionModule(reactContext),
+      FocusExitLockModule(reactContext),
       FocusVisionModule(reactContext),
       FocusAlarmAudioModule(reactContext),
       FocusSessionServiceModule(reactContext)
@@ -2289,7 +2485,7 @@ module.exports = function withFocusAlarm(config) {
     return modConfig;
   });
 
-  // 3. MainActivity runtime window flags (setShowWhenLocked, setTurnScreenOn, dismiss keyguard)
+  // 3. MainActivity runtime window flags + onUserLeaveHint Home/Recents exit-lock hook
   config = withMainActivity(config, (modConfig) => {
     const { language } = modConfig.modResults;
     if (language === 'kt') {
@@ -2304,7 +2500,7 @@ module.exports = function withFocusAlarm(config) {
         false,
       );
 
-      const merged = mergeContents({
+      let updated = mergeContents({
         src: withImports,
         tag: 'procrastistop-lockscreen-flags',
         comment: '    //',
@@ -2326,9 +2522,24 @@ module.exports = function withFocusAlarm(config) {
           '      )',
           '    }',
         ].join('\n'),
-      });
+      }).contents;
 
-      modConfig.modResults.contents = merged.contents;
+      if (!updated.includes('override fun onUserLeaveHint')) {
+        const lastBrace = updated.lastIndexOf('}');
+        if (lastBrace !== -1) {
+          const hookBlock = [
+            '',
+            '  override fun onUserLeaveHint() {',
+            '    super.onUserLeaveHint()',
+            '    FocusExitLockController.onUserAttemptedLeave(applicationContext)',
+            '  }',
+            '',
+          ].join('\n');
+          updated = updated.slice(0, lastBrace) + hookBlock + updated.slice(lastBrace);
+        }
+      }
+
+      modConfig.modResults.contents = updated;
     }
     return modConfig;
   });
