@@ -7,6 +7,7 @@ export interface SwipeKillEventPayload {
   terminatedAtMs: number;
   rescheduledAtMs: number;
   pastDue?: boolean;
+  reason?: 'swipe_kill' | 'away_timeout';
 }
 
 interface FocusSessionServiceNativeModule {
@@ -17,9 +18,12 @@ interface FocusSessionServiceNativeModule {
     endTimestampMs: number,
     plannedSeconds: number,
     deadlineMs: number,
+    blockedPackages: string[],
   ) => Promise<boolean>;
   pauseTracking: (remainingSeconds: number) => Promise<boolean>;
   stopTracking: () => Promise<boolean>;
+  notifyAppBackgrounded?: () => Promise<boolean>;
+  notifyAppForegrounded?: () => Promise<boolean>;
   consumePendingSwipeKillEvent: () => Promise<SwipeKillEventPayload | null>;
 }
 
@@ -34,6 +38,7 @@ export async function startLiveCountdownService(params: {
   endTimestampMs: number;
   plannedSeconds: number;
   deadlineMs?: number | null;
+  blockedPackages?: string[];
 }): Promise<void> {
   if (Platform.OS !== 'android' || !nativeService?.startTracking) return;
   try {
@@ -44,6 +49,7 @@ export async function startLiveCountdownService(params: {
       params.endTimestampMs,
       Math.max(60, Math.round(params.plannedSeconds)),
       params.deadlineMs && Number.isFinite(params.deadlineMs) ? params.deadlineMs : 0,
+      params.blockedPackages ?? [],
     );
   } catch {
     // Non-fatal if OS restricts foreground service start
@@ -63,6 +69,24 @@ export async function stopLiveCountdownService(): Promise<void> {
   if (Platform.OS !== 'android' || !nativeService?.stopTracking) return;
   try {
     await nativeService.stopTracking();
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function notifyAppBackgrounded(): Promise<void> {
+  if (Platform.OS !== 'android' || !nativeService?.notifyAppBackgrounded) return;
+  try {
+    await nativeService.notifyAppBackgrounded();
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function notifyAppForegrounded(): Promise<void> {
+  if (Platform.OS !== 'android' || !nativeService?.notifyAppForegrounded) return;
+  try {
+    await nativeService.notifyAppForegrounded();
   } catch {
     // Non-fatal
   }
