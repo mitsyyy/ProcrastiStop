@@ -12,7 +12,8 @@ import { useTaskStore } from '@/store/taskStore';
 
 export default function EditTaskScreen() {
   const insets = useSafeAreaInsets();
-  const { taskId } = useLocalSearchParams<{ taskId: string }>();
+  const rawParams = useLocalSearchParams<{ taskId: string | string[] }>();
+  const taskId = Array.isArray(rawParams.taskId) ? rawParams.taskId[0] : rawParams.taskId;
 
   const task = useTaskStore((s) => s.tasks.find((item) => item.id === taskId));
   const updateTask = useTaskStore((s) => s.updateTask);
@@ -37,7 +38,14 @@ export default function EditTaskScreen() {
     const startTimeChanged = values.dailySessionStartTime !== task.dailySessionStartTime;
     await updateTask(task.id, {
       ...values,
-      ...(startTimeChanged ? { lastAutoStartedDate: null } : {}),
+      ...(startTimeChanged
+        ? {
+            lastAutoStartedDate: null,
+            lastSkippedAt: null,
+            rescheduledStartAt: null,
+            ...(task.status === 'skipped' ? { status: 'pending' as const } : {}),
+          }
+        : {}),
     });
     showToast('Task and anti-procrastination schedule updated.', 'success');
     router.back();
@@ -46,6 +54,7 @@ export default function EditTaskScreen() {
   return (
     <TaskForm
       mode="edit"
+      editingTaskId={task.id}
       initialTask={task}
       onSubmit={handleSubmit}
       onCancel={() => router.back()}

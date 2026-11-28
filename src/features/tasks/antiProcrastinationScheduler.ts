@@ -6,10 +6,33 @@ export const DEADLINE_BUFFER_HOURS = 24;
 export const DEADLINE_BUFFER_MS = DEADLINE_BUFFER_HOURS * 60 * 60 * 1000;
 export const SKIP_RESCHEDULE_DELAY_MINUTES = 60;
 export const SKIP_RESCHEDULE_DELAY_MS = SKIP_RESCHEDULE_DELAY_MINUTES * 60 * 1000;
+export const FINAL_HOUR_SKIP_LOCK_MS = 60 * 60 * 1000;
+export const AWAY_ABANDON_TIMEOUT_MINUTES = 5;
+export const AWAY_ABANDON_TIMEOUT_MS = AWAY_ABANDON_TIMEOUT_MINUTES * 60 * 1000;
+export const ALARM_UNTOUCHED_TIMEOUT_MINUTES = 3;
+export const ALARM_UNTOUCHED_TIMEOUT_MS = ALARM_UNTOUCHED_TIMEOUT_MINUTES * 60 * 1000;
+export const REMINDER_WINDOW_HOURS = 12;
+export const REMINDER_WINDOW_MS = REMINDER_WINDOW_HOURS * 60 * 60 * 1000;
 export const MIN_DAILY_REMINDERS = 3;
 export const MAX_DAILY_REMINDERS = 8;
 export const DEFAULT_DAILY_SESSION_TIME = '19:00';
 export const DEFAULT_SESSION_DURATION_MINUTES = 45;
+
+/**
+ * Returns true only when strictly more than 1 hour (> 3,600,000 ms) remains before the
+ * task's deadline. When 1 hour or less remains, Skip & Reschedule (+1 hour) must be
+ * hidden and blocked so the user cannot push a session into or past the final hour.
+ */
+export function canSkipAndRescheduleTask(
+  task: Pick<Task, 'deadline'> | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (!task?.deadline) return true;
+  const deadlineMs = new Date(task.deadline).getTime();
+  if (Number.isNaN(deadlineMs)) return true;
+  const remainingMs = deadlineMs - nowMs;
+  return remainingMs > FINAL_HOUR_SKIP_LOCK_MS;
+}
 
 const PRIORITY_RANK: Record<TaskPriority, number> = {
   high: 0,
@@ -42,12 +65,42 @@ export function isTaskPastDue(task: Pick<Task, 'deadline'>, nowMs = Date.now()):
   return nowMs >= deadlineMs;
 }
 
-export function isTaskClosedOrTerminal(task: Pick<Task, 'status'>): boolean {
-  return (
-    task.status === 'completed' ||
-    task.status === 'cancelled' ||
-    task.status === 'missed'
-  );
+/**
+ * Returns true when a task has a valid explicit rescheduled attempt (+1h after skip
+ * or untouched 3-min alarm) that is still strictly before the task's deadline.
+ */
+export function hasActiveRescheduledAttempt(
+  task: Pick<Task, 'rescheduledStartAt' | 'deadline'>,
+  nowMs = Date.now(),
+): boolean {
+  if (!task.rescheduledStartAt) return false;
+  const reschedMs = new Date(task.rescheduledStartAt).getTime();
+  if (Number.isNaN(reschedMs)) return false;
+  if (isTaskPastDue(task, nowMs)) return false;
+  if (task.deadline) {
+    const deadlineMs = new Date(task.deadline).getTime();
+    if (!Number.isNaN(deadlineMs) && reschedMs >= deadlineMs) return false;
+  }
+  return true;
+}
+
+export function isTaskClosedOrTerminal(
+  task: Pick<Task, 'status'> & Partial<Pick<Task, 'rescheduledStartAt' | 'deadline'>>,
+  nowMs = Date.now(),
+): boolean {
+  if (task.status === 'completed' || task.status === 'cancelled') {
+    return true;
+  }
+  if (task.status === 'missed') {
+    return !hasActiveRescheduledAttempt(
+      {
+        rescheduledStartAt: task.rescheduledStartAt ?? null,
+        deadline: task.deadline ?? null,
+      },
+      nowMs,
+    );
+  }
+  return false;
 }
 
 /**
@@ -197,35 +250,42 @@ export function findScheduledSessionOverlap(
   const candidateUpcomingStartMs = candidateUpcomingStart.getTime();
   const candidateUpcomingEndMs = candidateUpcomingStartMs + newDuration * 60_000;
 
+  const excludeId = candidate.excludeTaskId?.trim();
+
   for (const existing of existingTasks) {
-    if (candidate.excludeTaskId && existing.id === candidate.excludeTaskId) continue;
-    if (isTaskClosedOrTerminal(existing)) continue;
+    if (excludeId && existing.id === excludeId) continue;
+    if (isTaskClosedOrTerminal(existing, nowMs)) continue;
     if (isTaskPastDue(existing, nowMs)) continue;
 
     const existingDur = getTaskSessionDurationMinutes(existing, fallbackDur);
 
-    // 1. Check daily recurring focus slot across full duration (including midnight wraparound)
-    const existingHHmm = existing.dailySessionStartTime || fallbackHHmm;
-    const parsedExisting = parseHHmm(existingHHmm);
-    const existingStartMin = parsedExisting.hour24 * 60 + parsedExisting.minute;
-    const existingEndMin = existingStartMin + existingDur;
+    // 1. Check daily recurring focus slot ONLY for active/pending tasks.
+    //    When a task's status is 'skipped' (or 'missed'), its original scheduled time slot is
+    //    immediately released (e.g., 9:30 PM skipped -> 9:40 PM new task is allowed), while
+    //    Check #2 below still protects its new +1h rescheduled slot (10:30 PM - 11:15 PM).
+    if (existing.status !== 'skipped' && existing.status !== 'missed') {
+      const existingHHmm = existing.dailySessionStartTime || fallbackHHmm;
+      const parsedExisting = parseHHmm(existingHHmm);
+      const existingStartMin = parsedExisting.hour24 * 60 + parsedExisting.minute;
+      const existingEndMin = existingStartMin + existingDur;
 
-    for (const dayShift of [-1440, 0, 1440]) {
-      const shiftedStart = existingStartMin + dayShift;
-      const shiftedEnd = existingEndMin + dayShift;
-      if (newStartMin < shiftedEnd && newEndMin > shiftedStart) {
-        const conflictRangeLabel = `${formatMinutesOfDayLabel(existingStartMin)} – ${formatMinutesOfDayLabel(existingEndMin)}`;
-        const earliestAvailableLabel = formatMinutesOfDayLabel(existingEndMin);
-        return {
-          conflictingTask: existing,
-          conflictRangeLabel,
-          earliestAvailableLabel,
-          errorMessage: `Conflicts with "${existing.title}" (${conflictRangeLabel}). Earliest available slot: ${earliestAvailableLabel}.`,
-        };
+      for (const dayShift of [-1440, 0, 1440]) {
+        const shiftedStart = existingStartMin + dayShift;
+        const shiftedEnd = existingEndMin + dayShift;
+        if (newStartMin < shiftedEnd && newEndMin > shiftedStart) {
+          const conflictRangeLabel = `${formatMinutesOfDayLabel(existingStartMin)} – ${formatMinutesOfDayLabel(existingEndMin)}`;
+          const earliestAvailableLabel = formatMinutesOfDayLabel(existingEndMin);
+          return {
+            conflictingTask: existing,
+            conflictRangeLabel,
+            earliestAvailableLabel,
+            errorMessage: `Conflicts with "${existing.title}" (${conflictRangeLabel}). Earliest available slot: ${earliestAvailableLabel}.`,
+          };
+        }
       }
     }
 
-    // 2. Also check any active future +1h skip-rescheduled window
+    // 2. Check any active future +1h skip-rescheduled window
     if (existing.rescheduledStartAt) {
       const reschedStartMs = new Date(existing.rescheduledStartAt).getTime();
       const reschedEndMs = reschedStartMs + existingDur * 60_000;
@@ -249,7 +309,8 @@ export function findScheduledSessionOverlap(
 
 /**
  * Returns the next upcoming focus session Date for an open task, honoring any active
- * explicit 1-hour skip reschedule timestamp before falling back to the daily start time.
+ * explicit 1-hour reschedule timestamp (from skip or 3-min untouched alarm) before falling
+ * back to the daily start time.
  * Enforces Past Due Date Cutoff: once `now >= task.deadline`, returns null permanently.
  */
 export function computeNextDailySessionDate(
@@ -258,14 +319,14 @@ export function computeNextDailySessionDate(
   now = new Date(),
 ): Date | null {
   const nowMs = now.getTime();
-  if (isTaskClosedOrTerminal(task) || isTaskPastDue(task, nowMs)) {
+  if (isTaskClosedOrTerminal(task, nowMs) || isTaskPastDue(task, nowMs)) {
     return null;
   }
 
   const deadlineMs = task.deadline ? new Date(task.deadline).getTime() : null;
   const hasValidDeadline = deadlineMs !== null && !Number.isNaN(deadlineMs);
 
-  // Skip Exception Rule: explicit skip shifts T_start forward by +1 hour (strictly before dueDate)
+  // Explicit +1h reschedule timestamp takes precedence (strictly before dueDate)
   if (task.rescheduledStartAt) {
     const rescheduledMs = new Date(task.rescheduledStartAt).getTime();
     if (!Number.isNaN(rescheduledMs) && rescheduledMs > nowMs) {
@@ -274,6 +335,11 @@ export function computeNextDailySessionDate(
       }
       return null;
     }
+  }
+
+  // A Missed task only stays active for its explicit +1h retry; never fall back to daily repeats
+  if (task.status === 'missed') {
+    return null;
   }
 
   const hhmm = task.dailySessionStartTime || fallbackHHmm;
@@ -295,36 +361,53 @@ export function computeNextDailySessionDate(
   return tomorrowSession;
 }
 
+export interface DailyNudgeOptions {
+  /**
+   * When true (used in task setup schedule previews), returns the full 12-hour window
+   * schedule regardless of the current wall-clock time. When false (default, used for
+   * OS scheduling), returns only upcoming timestamps strictly after referenceNow.
+   */
+  includeElapsedInWindow?: boolean;
+}
+
 /**
- * Dynamic Proportional Pre-Session Reminder Math:
- *   DeltaT = T_start - T_now
- *   Step   = DeltaT / (N + 1)
- *   R_k    = T_now + (k * Step), for k = 1, 2, ..., N
+ * Full-Day 12-Hour Pre-Session Reminder Spacing (Minimum 3 Reminders):
+ * Spreads N reminders evenly across the 12-hour window leading up to T_start so nudges
+ * never cluster inside the same hour.
  *
- * Strictly enforces hard cutoff R_k < T_start so zero pre-session reminders can fire
- * at or after the scheduled session start time.
+ * Example: T_start = 7:00 PM, 12-hour window starts at 7:00 AM, N = 3:
+ *   step = 12h / 3 = 4h, final reminder = T_start - 1h (6:00 PM)
+ *   -> 10:00 AM, 2:00 PM, 6:00 PM.
+ *
+ * Strictly enforces R_i < T_start so zero reminders fire at or after session start.
  */
 export function computeDailyNudgeDates(
   sessionDate: Date,
   reminderCount?: number,
   referenceNow = new Date(),
+  options?: DailyNudgeOptions,
 ): Date[] {
   const count = normalizeDailyReminderCount(reminderCount);
   const nowMs = referenceNow.getTime();
   const startMs = sessionDate.getTime();
-  const deltaMs = startMs - nowMs;
+  const includeElapsed = Boolean(options?.includeElapsedInWindow);
 
-  if (deltaMs <= 60_000) {
+  if (!includeElapsed && startMs - nowMs <= 60_000) {
     return [];
   }
 
-  const stepMs = deltaMs / (count + 1);
+  const stepMs = REMINDER_WINDOW_MS / count;
+  const leadBeforeStartMs = Math.min(60 * 60 * 1000, Math.floor(stepMs / 2));
+  const windowStartMs = startMs - REMINDER_WINDOW_MS;
   const nudges: Date[] = [];
 
-  for (let k = 1; k <= count; k++) {
-    const timestampMs = Math.floor(nowMs + k * stepMs);
-    if (timestampMs > nowMs && timestampMs < startMs) {
-      nudges.push(new Date(timestampMs));
+  for (let i = 0; i < count; i++) {
+    const stepsBeforeLast = count - 1 - i;
+    const timestampMs = Math.round(startMs - leadBeforeStartMs - stepsBeforeLast * stepMs);
+    if (timestampMs >= windowStartMs && timestampMs < startMs) {
+      if (includeElapsed || timestampMs > nowMs + 2000) {
+        nudges.push(new Date(timestampMs));
+      }
     }
   }
 
@@ -353,6 +436,9 @@ export interface MissedTaskTransition {
  * Identifies tasks that must immediately transition to "Missed" with ZERO +1h reschedule:
  * 1) Past Due Date Cutoff: currentTime >= task.deadline
  * 2) Unstarted Session Window Passed (e.g., app uninstalled/reinstalled or closed past window)
+ *
+ * Strictly protects tasks with an active future +1h `rescheduledStartAt` from being
+ * prematurely marked Missed by the old daily session window check.
  */
 export function findTasksToMarkMissed(
   tasks: Task[],
@@ -374,7 +460,7 @@ export function findTasksToMarkMissed(
   const transitions: MissedTaskTransition[] = [];
 
   for (const task of tasks) {
-    if (isTaskClosedOrTerminal(task)) continue;
+    if (isTaskClosedOrTerminal(task, nowMs)) continue;
     if (task.id === activeTaskId) continue;
 
     // 1. Past Due Date Cutoff: once currentTime >= dueDate, permanently mark Missed
@@ -385,11 +471,14 @@ export function findTasksToMarkMissed(
 
     const durationMs = getTaskSessionDurationMinutes(task, fallbackDurationMinutes) * 60_000;
 
-    // 2. Unstarted +1h rescheduled slot whose window already ended -> Missed (no further +1h!)
+    // 2. Active +1h rescheduled slot: ONLY evaluate the rescheduled window and NEVER fall
+    //    through to today's old daily overdue check (fixes premature Missed bug).
     if (task.rescheduledStartAt) {
       const reschedMs = new Date(task.rescheduledStartAt).getTime();
-      if (!Number.isNaN(reschedMs) && nowMs >= reschedMs + durationMs) {
-        transitions.push({ taskId: task.id, reason: 'window_passed_unstarted', todayKey });
+      if (!Number.isNaN(reschedMs)) {
+        if (nowMs >= reschedMs + durationMs) {
+          transitions.push({ taskId: task.id, reason: 'window_passed_unstarted', todayKey });
+        }
         continue;
       }
     }
@@ -412,8 +501,7 @@ export function findTasksToMarkMissed(
 /**
  * Determines whether any open task is CURRENTLY INSIDE its active scheduled session window
  * without being started or completed today.
- * Strictly ignores past-due tasks, Missed tasks, and already-elapsed windows (never auto-starts
- * old missed sessions on reopen).
+ * Strictly ignores past-due tasks, closed Missed tasks, and already-elapsed windows.
  */
 export function findTaskDueForAutoStart(
   tasks: Task[],
@@ -435,13 +523,15 @@ export function findTaskDueForAutoStart(
   const nowMs = now.getTime();
 
   const candidates = tasks.filter((task) => {
-    if (isTaskClosedOrTerminal(task)) return false;
+    if (isTaskClosedOrTerminal(task, nowMs)) return false;
     if (isTaskPastDue(task, nowMs)) return false;
     if (task.autoStartEnabled === false) return false;
 
     const durationMs = getTaskSessionDurationMinutes(task, fallbackDurationMinutes) * 60_000;
 
-    // Prioritize an explicit 1-hour rescheduled alarm ONLY while inside its active window
+    // Prioritize an explicit 1-hour rescheduled alarm ONLY while inside its active window.
+    // If a task was skipped (e.g. at 6:26 PM -> rescheduled to 7:26 PM), reopening at 6:29 PM
+    // returns false here because nowMs < rescheduledMs, and NEVER falls through to daily time.
     if (task.rescheduledStartAt) {
       const rescheduledMs = new Date(task.rescheduledStartAt).getTime();
       if (!Number.isNaN(rescheduledMs)) {
@@ -449,6 +539,14 @@ export function findTaskDueForAutoStart(
       }
     }
 
+    // Skipped or Missed tasks without a currently due rescheduledStartAt must NEVER re-trigger
+    if (task.status === 'skipped' || task.status === 'missed') return false;
+    if (task.lastSkippedAt) {
+      const lastSkipMs = new Date(task.lastSkippedAt).getTime();
+      if (!Number.isNaN(lastSkipMs) && nowMs - lastSkipMs < SKIP_RESCHEDULE_DELAY_MS) {
+        return false;
+      }
+    }
     if (task.lastAutoStartedDate === todayKey) return false;
 
     const hhmm = task.dailySessionStartTime || fallbackHHmm;

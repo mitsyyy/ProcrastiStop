@@ -68,6 +68,7 @@ export interface TaskFormValues {
 
 interface TaskFormProps {
   mode: 'create' | 'edit';
+  editingTaskId?: string;
   initialTask?: Task;
   onSubmit: (values: TaskFormValues) => Promise<void>;
   onCancel: () => void;
@@ -81,7 +82,13 @@ const PRIORITIES: { value: TaskPriority; label: string }[] = [
 
 const DAILY_REMINDER_OPTIONS = [3, 4, 5, 6] as const;
 
-export function TaskForm({ mode, initialTask, onSubmit, onCancel }: TaskFormProps) {
+export function TaskForm({
+  mode,
+  editingTaskId,
+  initialTask,
+  onSubmit,
+  onCancel,
+}: TaskFormProps) {
   const palette = useAppTheme();
   const insets = useSafeAreaInsets();
   const preferences = useSettingsStore((s) => s.preferences);
@@ -121,6 +128,9 @@ export function TaskForm({ mode, initialTask, onSubmit, onCancel }: TaskFormProp
   const [referenceNowMs] = useState<number>(() => Date.now());
   const [submittedOnce, setSubmittedOnce] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [closingAfterSave, setClosingAfterSave] = useState(false);
+
+  const excludeTaskId = editingTaskId ?? initialTask?.id;
 
   const deadline = useMemo(
     () => combineDateKeyAndTimeToIso(deadlineDateKey, deadlineTimeHHmm),
@@ -140,33 +150,36 @@ export function TaskForm({ mode, initialTask, onSubmit, onCancel }: TaskFormProp
   );
 
   // Strict full-duration session time-slot overlap guard
-  const sessionOverlap = useMemo(
-    () =>
-      findScheduledSessionOverlap(
-        {
-          excludeTaskId: initialTask?.id,
-          dailySessionStartTime,
-          estimatedMinutes: parsedEstimatedMinutes,
-          deadline,
-        },
-        existingTasks,
-        {
-          fallbackHHmm: preferences.defaultDailySessionStartTime,
-          fallbackDurationMinutes: preferences.focusDefaultMinutes,
-          now: new Date(referenceNowMs),
-        },
-      ),
-    [
-      initialTask?.id,
-      dailySessionStartTime,
-      parsedEstimatedMinutes,
-      deadline,
+  // Synchronously excludes editingTaskId/initialTask.id on initial mount and suppresses post-save
+  // re-render flashes while navigating back after saving a newly created/edited task.
+  const sessionOverlap = useMemo(() => {
+    if (saving || closingAfterSave) return null;
+    return findScheduledSessionOverlap(
+      {
+        excludeTaskId,
+        dailySessionStartTime,
+        estimatedMinutes: parsedEstimatedMinutes,
+        deadline,
+      },
       existingTasks,
-      preferences.defaultDailySessionStartTime,
-      preferences.focusDefaultMinutes,
-      referenceNowMs,
-    ],
-  );
+      {
+        fallbackHHmm: preferences.defaultDailySessionStartTime,
+        fallbackDurationMinutes: preferences.focusDefaultMinutes,
+        now: new Date(referenceNowMs),
+      },
+    );
+  }, [
+    saving,
+    closingAfterSave,
+    excludeTaskId,
+    dailySessionStartTime,
+    parsedEstimatedMinutes,
+    deadline,
+    existingTasks,
+    preferences.defaultDailySessionStartTime,
+    preferences.focusDefaultMinutes,
+    referenceNowMs,
+  ]);
 
   const titleCheck = validateTaskTitle(title);
   const estimateCheck = validateEstimatedMinutes(estimatedInput);
@@ -196,7 +209,9 @@ export function TaskForm({ mode, initialTask, onSubmit, onCancel }: TaskFormProp
 
   const schedulePreview = useMemo(() => {
     const refNow = new Date(referenceNowMs);
-    const nudgeDates = computeDailyNudgeDates(upcomingSessionDate, dailyReminderCount, refNow);
+    const nudgeDates = computeDailyNudgeDates(upcomingSessionDate, dailyReminderCount, refNow, {
+      includeElapsedInWindow: true,
+    });
     const preAlert = computePreSessionAlertDate(
       upcomingSessionDate,
       preferences.remindBeforeSessionMinutes,
@@ -249,7 +264,7 @@ export function TaskForm({ mode, initialTask, onSubmit, onCancel }: TaskFormProp
     });
     const liveOverlap = findScheduledSessionOverlap(
       {
-        excludeTaskId: initialTask?.id,
+        excludeTaskId,
         dailySessionStartTime,
         estimatedMinutes: parsedEstimatedMinutes,
         deadline,
@@ -276,6 +291,7 @@ export function TaskForm({ mode, initialTask, onSubmit, onCancel }: TaskFormProp
     }
 
     setSaving(true);
+    setClosingAfterSave(true);
     try {
       await onSubmit({
         title: title.trim(),
@@ -290,6 +306,9 @@ export function TaskForm({ mode, initialTask, onSubmit, onCancel }: TaskFormProp
         autoStartEnabled,
         estimatedMinutes: parsedEstimatedMinutes,
       });
+    } catch (err) {
+      setClosingAfterSave(false);
+      throw err;
     } finally {
       setSaving(false);
     }
@@ -545,7 +564,7 @@ export function TaskForm({ mode, initialTask, onSubmit, onCancel }: TaskFormProp
                     ]}
                   >
                     <Text style={[Typography.small, { color: palette.textSecondary }]}>
-                      Proportional nudges: {schedulePreview.nudgesText}
+                      12-hr reminders: {schedulePreview.nudgesText}
                     </Text>
                     <Text style={[Typography.small, { color: palette.accentMint }]}>
                       {preferences.remindBeforeSessionMinutes}-min warning: {schedulePreview.preAlertText}{' '}
