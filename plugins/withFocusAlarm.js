@@ -1520,19 +1520,40 @@ function ensurePermission(manifest, permissionName) {
 }
 
 module.exports = function withFocusAlarm(config) {
-  // 1. Add bundled offline Google ML Kit Image Labeling + Text Recognition (OCR) + CameraX 1.6.0
-  // Note: Do NOT force listenablefuture:1.0 in :app — React Native / Guava 33.3.1 already bundles
-  // com.google.common.util.concurrent.ListenableFuture and uses the 9999.0-empty stub automatically.
+  // 1. Add bundled offline MediaPipe Tasks Vision (EfficientDet-Lite2 3D Object Detector) +
+  //    ML Kit Object Detection & Fine Labeling + CameraX 1.6.0
+  //    Note: Do NOT force com.google.guava:listenablefuture:1.0 in :app.
   config = withAppBuildGradle(config, (modConfig) => {
+    let contents = modConfig.modResults.contents;
+
+    const withNoCompress = mergeContents({
+      src: contents,
+      tag: 'procrastistop-tflite-nocompress',
+      comment: '    //',
+      anchor: /android\s*\{/,
+      offset: 1,
+      newSrc: [
+        '    aaptOptions {',
+        '        noCompress "tflite"',
+        '    }',
+        '    androidResources {',
+        '        noCompress += "tflite"',
+        '    }',
+      ].join('\n'),
+    });
+    contents = withNoCompress.contents;
+
     const withDeps = mergeContents({
-      src: modConfig.modResults.contents,
+      src: contents,
       tag: 'procrastistop-mlkit-vision',
       comment: '    //',
       anchor: /dependencies\s*\{/,
       offset: 1,
       newSrc: [
+        '    implementation("com.google.mediapipe:tasks-vision:0.10.29")',
+        '    implementation("com.google.mlkit:object-detection:17.0.2")',
         '    implementation("com.google.mlkit:image-labeling:17.0.9")',
-        '    implementation("com.google.mlkit:text-recognition:16.0.1")',
+        '    implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.1")',
         '    implementation("androidx.camera:camera-core:1.6.0")',
         '    implementation("androidx.camera:camera-camera2:1.6.0")',
         '    implementation("androidx.camera:camera-lifecycle:1.6.0")',
@@ -1694,16 +1715,18 @@ module.exports = function withFocusAlarm(config) {
     return modConfig;
   });
 
-  // 5. Write native Kotlin files into android/app/src/main/java/<package>/
+  // 5. Write native Kotlin files and bundled EfficientDet-Lite2 3D vision model
   config = withDangerousMod(config, [
     'android',
     async (modConfig) => {
       const packageName = modConfig.android?.package || 'com.procrastistop.app';
       const rawScheme = modConfig.scheme;
       const scheme = Array.isArray(rawScheme) ? rawScheme[0] : rawScheme || 'procrastistop';
+      const androidRoot = modConfig.modRequest.platformProjectRoot;
+      const projectRoot = modConfig.modRequest.projectRoot;
 
       const packagePath = path.join(
-        modConfig.modRequest.platformProjectRoot,
+        androidRoot,
         'app',
         'src',
         'main',
@@ -1738,9 +1761,40 @@ module.exports = function withFocusAlarm(config) {
 
       fs.writeFileSync(
         path.join(packagePath, 'FocusOverlayPermissionModule.kt'),
-        buildKotlinNativeModulesSource(packageName),
+        buildKotlinNativeModulesSource(packageName, scheme),
         'utf8',
       );
+
+      // Ensure R8 / ProGuard in preview & release APKs never strips MediaPipe or ML Kit JNI classes
+      const proguardPath = path.join(androidRoot, 'app', 'proguard-rules.pro');
+      const keepRules = [
+        '',
+        '# ProcrastiStop MediaPipe & ML Kit Vision keep rules',
+        '-keep class com.google.mediapipe.** { *; }',
+        '-dontwarn com.google.mediapipe.**',
+        '-keep class com.google.mlkit.** { *; }',
+        '',
+      ].join('\n');
+      if (fs.existsSync(proguardPath)) {
+        const existingRules = fs.readFileSync(proguardPath, 'utf8');
+        if (!existingRules.includes('com.google.mediapipe.**')) {
+          fs.writeFileSync(proguardPath, existingRules + keepRules, 'utf8');
+        }
+      } else {
+        fs.writeFileSync(proguardPath, keepRules, 'utf8');
+      }
+
+      // Copy bundled offline MediaPipe EfficientDet-Lite2 3D Object Detector model into Android assets
+      const srcModelPath = path.join(projectRoot, 'assets', 'models', 'efficientdet_lite2.tflite');
+      const destAssetsDir = path.join(androidRoot, 'app', 'src', 'main', 'assets');
+      fs.mkdirSync(destAssetsDir, { recursive: true });
+      if (fs.existsSync(srcModelPath)) {
+        fs.copyFileSync(srcModelPath, path.join(destAssetsDir, 'efficientdet_lite2.tflite'));
+      } else {
+        throw new Error(
+          'Missing bundled 3D object detection model at assets/models/efficientdet_lite2.tflite',
+        );
+      }
 
       return modConfig;
     },
