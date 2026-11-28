@@ -35,7 +35,8 @@ export type AppIconName =
   | 'close'
   | 'refresh'
   | 'alert'
-  | 'trash';
+  | 'trash'
+  | 'zap';
 
 interface AppIconProps {
   name: AppIconName;
@@ -235,6 +236,8 @@ function renderPaths(name: AppIconName, color: string, strokeWidth: number): Rea
           <Path d="M10 11v6M14 11v6" {...common} />
         </>
       );
+    case 'zap':
+      return <Path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" {...common} />;
   }
 }
 

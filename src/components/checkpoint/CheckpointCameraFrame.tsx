@@ -17,6 +17,8 @@ interface CheckpointCameraFrameProps {
   targetItem: CheckpointTargetItem;
   active: boolean;
   cameraInstanceKey?: number;
+  torchEnabled?: boolean;
+  onToggleTorch?: () => void;
   onFlipCamera: () => void;
   onCameraReady?: () => void;
   mountError: string | null;
@@ -37,6 +39,8 @@ export function CheckpointCameraFrame({
   targetItem,
   active,
   cameraInstanceKey = 0,
+  torchEnabled = false,
+  onToggleTorch,
   onFlipCamera,
   onCameraReady,
   mountError,
@@ -52,6 +56,7 @@ export function CheckpointCameraFrame({
     : Math.min(1, Math.max(0, consecutiveMatches / Math.max(1, requiredMatches)));
   const isLockingOn = consecutiveMatches > 0 || isVerified;
   const bracketColor = isVerified ? '#55dda0' : isLockingOn ? '#ffc83d' : '#ffffff';
+  const effectiveTorchEnabled = Boolean(torchEnabled && facing === 'back');
 
   const fallbackShortLabel = getCheckpointItemOption(targetItem).shortLabel || 'Book';
   const trimmedOverlay =
@@ -78,6 +83,7 @@ export function CheckpointCameraFrame({
           facing={facing === 'front' ? 'front' : 'back'}
           active={active}
           targetItem={targetItem}
+          torchEnabled={effectiveTorchEnabled}
         />
       ) : (
         <CameraView
@@ -85,6 +91,7 @@ export function CheckpointCameraFrame({
           ref={cameraRef}
           style={StyleSheet.absoluteFill}
           facing={facing}
+          enableTorch={effectiveTorchEnabled}
           onCameraReady={onCameraReady}
           onMountError={(e) =>
             onMountError(e.message || 'Camera preview unavailable on this device')
@@ -106,14 +113,36 @@ export function CheckpointCameraFrame({
         <View style={[styles.corner, styles.bottomRight, { borderColor: bracketColor }]} />
       </View>
 
-      {/* Flip Camera Button */}
-      <Pressable
-        onPress={onFlipCamera}
-        accessibilityLabel="Flip camera"
-        style={styles.flipBtn}
-      >
-        <AppIcon name="refresh" size={18} color="#ffffff" />
-      </Pressable>
+      {/* Top-Right Camera Controls: Torch / Flashlight Toggle + Flip Camera */}
+      <View style={styles.cameraControlsRow}>
+        {onToggleTorch ? (
+          <Pressable
+            onPress={onToggleTorch}
+            accessibilityLabel={effectiveTorchEnabled ? 'Turn off flashlight' : 'Turn on flashlight'}
+            accessibilityRole="button"
+            style={[
+              styles.controlBtn,
+              effectiveTorchEnabled && styles.torchBtnActive,
+              facing === 'front' && styles.controlBtnDimmed,
+            ]}
+          >
+            <AppIcon
+              name="zap"
+              size={18}
+              color={effectiveTorchEnabled ? '#122019' : '#ffffff'}
+            />
+          </Pressable>
+        ) : null}
+
+        <Pressable
+          onPress={onFlipCamera}
+          accessibilityLabel="Flip camera"
+          accessibilityRole="button"
+          style={styles.controlBtn}
+        >
+          <AppIcon name="refresh" size={18} color="#ffffff" />
+        </Pressable>
+      </View>
 
       {/* Live Target & Hover Progress Pill */}
       <View style={styles.bottomHud} pointerEvents="none">
@@ -251,16 +280,30 @@ const styles = StyleSheet.create({
     borderRightWidth: 3,
     borderBottomRightRadius: 6,
   },
-  flipBtn: {
+  cameraControlsRow: {
     position: 'absolute',
     top: Spacing.md,
     right: Spacing.md,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  controlBtn: {
     width: 38,
     height: 38,
     borderRadius: 19,
-    backgroundColor: 'rgba(0,0,0,0.48)',
+    backgroundColor: 'rgba(0,0,0,0.52)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.18)',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  torchBtnActive: {
+    backgroundColor: '#ffc83d',
+    borderColor: '#ffe082',
+  },
+  controlBtnDimmed: {
+    opacity: 0.48,
   },
   bottomHud: {
     position: 'absolute',
