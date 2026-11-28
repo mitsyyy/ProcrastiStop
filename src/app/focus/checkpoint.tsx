@@ -106,6 +106,7 @@ export default function CameraCheckpointScreen() {
   const sessionBindKey = `${mode ?? 'gate'}::${paramTaskId ?? activeSession?.id ?? 'open'}::${targetItem}`;
 
   const [facing, setFacing] = useState<CameraType>('back');
+  const [torchEnabled, setTorchEnabled] = useState(false);
   const [mountError, setMountError] = useState<string | null>(null);
   const [alarmRinging, setAlarmRinging] = useState(isAlarmMode);
   const [consecutiveMatches, setConsecutiveMatches] = useState(0);
@@ -119,6 +120,7 @@ export default function CameraCheckpointScreen() {
   // Refs for race-free real-time frame evaluation and strict navigation lock
   const activeTargetRef = useRef<CheckpointTargetItem>(targetItem);
   const consecutiveMatchesRef = useRef(0);
+  const blurGraceUsedRef = useRef(false);
   const verifiedLockRef = useRef(false);
   const allowExitRef = useRef(false);
   const lastLockWarningAtRef = useRef(0);

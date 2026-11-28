@@ -13,12 +13,23 @@ export interface MLKitImageLabel {
   confidence: number;
 }
 
+export interface Vision3DDetection {
+  category: string;
+  score: number;
+  aspectRatio: number;
+  areaRatio: number;
+  spineStructureScore: number;
+  source: 'mediapipe_3d' | 'mlkit_box';
+}
+
 export interface LiveVisionFrameEvent {
   targetItem: string;
+  detections: Vision3DDetection[];
   labels: MLKitImageLabel[];
   ocrText: string;
   ocrWordCount: number;
   ocrCharCount: number;
+  ocrLineCount?: number;
   timestampMs: number;
 }
 
@@ -31,6 +42,7 @@ export interface FocusLiveCameraNativeProps extends ViewProps {
   facing?: 'back' | 'front';
   active?: boolean;
   targetItem?: string;
+  torchEnabled?: boolean;
 }
 
 interface FocusVisionNativeModule {
@@ -72,6 +84,23 @@ export function subscribeToLiveVisionFrames(
   return DeviceEventEmitter.addListener('FocusLiveVisionFrame', (raw: unknown) => {
     if (!raw || typeof raw !== 'object') return;
     const obj = raw as Record<string, unknown>;
+    const rawDetections = Array.isArray(obj.detections) ? obj.detections : [];
+    const detections: Vision3DDetection[] = rawDetections
+      .filter(
+        (item): item is Record<string, unknown> =>
+          Boolean(item) && typeof item === 'object' && typeof (item as Record<string, unknown>).category === 'string',
+      )
+      .map((item) => ({
+        category: String(item.category),
+        score: typeof item.score === 'number' ? item.score : 0,
+        aspectRatio: typeof item.aspectRatio === 'number' ? item.aspectRatio : 1,
+        areaRatio: typeof item.areaRatio === 'number' ? item.areaRatio : 0,
+        spineStructureScore:
+          typeof item.spineStructureScore === 'number' ? item.spineStructureScore : 0.5,
+        source: item.source === 'mlkit_box' ? ('mlkit_box' as const) : ('mediapipe_3d' as const),
+      }))
+      .sort((a, b) => b.score - a.score);
+
     const rawLabels = Array.isArray(obj.labels) ? obj.labels : [];
     const labels: MLKitImageLabel[] = rawLabels
       .filter(
@@ -84,10 +113,12 @@ export function subscribeToLiveVisionFrames(
 
     listener({
       targetItem: typeof obj.targetItem === 'string' ? obj.targetItem : 'book',
+      detections,
       labels,
       ocrText: typeof obj.ocrText === 'string' ? obj.ocrText : '',
       ocrWordCount: typeof obj.ocrWordCount === 'number' ? obj.ocrWordCount : 0,
       ocrCharCount: typeof obj.ocrCharCount === 'number' ? obj.ocrCharCount : 0,
+      ocrLineCount: typeof obj.ocrLineCount === 'number' ? obj.ocrLineCount : 0,
       timestampMs: typeof obj.timestampMs === 'number' ? obj.timestampMs : Date.now(),
     });
   });
