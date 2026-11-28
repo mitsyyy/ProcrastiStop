@@ -65,7 +65,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     void syncScheduledPreSessionAndNudgeNotifications(
       nextTasks,
       useSettingsStore.getState().preferences,
-      null,
+      undefined,
       { requestPermissionIfUndetermined: true },
     );
     return created;
@@ -73,6 +73,15 @@ export const useTaskStore = create<TaskState>((set, get) => ({
 
   updateTask: async (id, changes) => {
     set({ error: null });
+    // Optimistically update in-memory store synchronously first so navigation/re-open checks
+    // immediately see Skipped / rescheduled state without any race window
+    const optimisticNowIso = new Date().toISOString();
+    set((state) => ({
+      tasks: state.tasks.map((t) =>
+        t.id === id ? { ...t, ...changes, updatedAt: optimisticNowIso } : t,
+      ),
+    }));
+
     const updated = await taskRepository.update(id, changes);
     const nextTasks = get().tasks.map((t) => (t.id === id ? updated : t));
     set({ tasks: nextTasks });
@@ -80,7 +89,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     void syncScheduledPreSessionAndNudgeNotifications(
       nextTasks,
       useSettingsStore.getState().preferences,
-      null,
+      undefined,
       { requestPermissionIfUndetermined: true },
     );
     return updated;
@@ -158,7 +167,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     void syncScheduledPreSessionAndNudgeNotifications(
       nextTasks,
       useSettingsStore.getState().preferences,
-      null,
+      undefined,
     );
   },
 
