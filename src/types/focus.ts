@@ -44,6 +44,7 @@ export interface PersistedActiveSession {
   lastSavedAtMs: number;
   checkpointTriggered: boolean;
   completionNotificationId?: string | null;
+  awaySinceMs?: number | null;
 }
 
 export interface FocusRepository {

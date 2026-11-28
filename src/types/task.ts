@@ -38,7 +38,9 @@ export interface Task {
   targetCompletionAt?: string | null; // Auto-scheduled 24h anti-procrastination buffer before deadline
   dailySessionStartTime?: string; // "HH:mm" local daily focus session start time
   rescheduledStartAt?: string | null; // ISO timestamp when auto-rescheduled (+1h after early skip)
-  requiredCheckpointItem?: CheckpointTargetItem; // Required desk item scanned via ML Kit before starting
+  lastSkippedAt?: string | null; // ISO timestamp when session was last skipped (blocks re-trigger on reopen)
+  blockedAppPackages?: string[]; // User-selected Android package names restricted during focus
+  requiredCheckpointItem?: CheckpointTargetItem; // Required desk item scanned via 3D Object AI before starting
   dailyReminderCount?: number; // Minimum 3 free-will reminders per day
   autoStartEnabled?: boolean; // Automatically start focus session when daily start time arrives
   lastAutoStartedDate?: string | null; // YYYY-MM-DD local date key of last auto-escalation
