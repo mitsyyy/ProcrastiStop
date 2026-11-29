@@ -14,6 +14,7 @@ import { ScreenBackground } from '@/components/ui/ScreenBackground';
 import { SecondaryButton } from '@/components/ui/SecondaryButton';
 import { Layout, Radii, Spacing, Typography } from '@/constants/theme';
 import {
+  canSkipAndRescheduleTask,
   formatTimeShort,
   getLocalDateKey,
   SKIP_RESCHEDULE_DELAY_MS,
@@ -26,20 +27,27 @@ import { useTaskStore } from '@/store/taskStore';
 
 export default function ActiveFocusScreen() {
   const insets = useSafeAreaInsets();
-  const { taskId: alarmTaskId, autoStart } = useLocalSearchParams<{
+  const {
+    taskId: alarmTaskId,
+    autoStart,
+    blockedPkg,
+    blockedName,
+    blockedTs,
+  } = useLocalSearchParams<{
     taskId?: string;
     autoStart?: string;
+    blockedPkg?: string;
+    blockedName?: string;
+    blockedTs?: string;
   }>();
   const [endModalVisible, setEndModalVisible] = useState(false);
   const [nextRetryLabel, setNextRetryLabel] = useState('1 hour from now');
   const autoStartTriggeredRef = useRef(false);
+  const lastHandledBlockedRef = useRef<string | null>(null);
 
-  const openEndModal = () => {
-    setNextRetryLabel(formatTimeShort(new Date(Date.now() + SKIP_RESCHEDULE_DELAY_MS)));
-    setEndModalVisible(true);
-  };
-
+  const tasks = useTaskStore((s) => s.tasks);
   const activeSession = useFocusStore((s) => s.activeSession);
+  const lastCompletedSession = useFocusStore((s) => s.lastCompletedSession);
   const remainingSeconds = useFocusStore((s) => s.remainingSeconds);
   const startSession = useFocusStore((s) => s.startSession);
   const pauseSession = useFocusStore((s) => s.pauseSession);
@@ -47,16 +55,53 @@ export default function ActiveFocusScreen() {
   const enterCheckpoint = useFocusStore((s) => s.enterCheckpoint);
   const recordInterruption = useFocusStore((s) => s.recordInterruption);
   const skipSessionAndReschedule = useFocusStore((s) => s.skipSessionAndReschedule);
+  const hadActiveSessionRef = useRef(Boolean(activeSession));
 
   const blockerSettings = useBlockerStore((s) => s.settings);
-  const runtimeStatus = useBlockerStore((s) => s.runtimeStatus);
   const demoBlockedAppModal = useBlockerStore((s) => s.demoBlockedAppModal);
+  const presentRealBlockedAppShield = useBlockerStore((s) => s.presentRealBlockedAppShield);
   const triggerSimulatedBlockedApp = useBlockerStore((s) => s.triggerSimulatedBlockedApp);
   const dismissBlockedAppModal = useBlockerStore((s) => s.dismissBlockedAppModal);
   const toggleBlockDuringFocus = useBlockerStore((s) => s.toggleBlockDuringFocus);
 
   const preferences = useSettingsStore((s) => s.preferences);
   const showToast = useSettingsStore((s) => s.showToast);
+
+  const linkedTask = activeSession?.taskId
+    ? (tasks.find((t) => t.id === activeSession.taskId) ?? null)
+    : null;
+
+  const openEndModal = () => {
+    if (!canSkipAndRescheduleTask(linkedTask, Date.now())) {
+      showToast(
+        '1 hour or less remains before your deadline — Skip & Reschedule is locked.',
+        'warning',
+      );
+      return;
+    }
+    setNextRetryLabel(formatTimeShort(new Date(Date.now() + SKIP_RESCHEDULE_DELAY_MS)));
+    setEndModalVisible(true);
+  };
+
+  useEffect(() => {
+    if (!blockedPkg) return;
+    const key = `${blockedPkg}::${blockedTs ?? blockedName ?? ''}`;
+    if (lastHandledBlockedRef.current === key) return;
+    lastHandledBlockedRef.current = key;
+    presentRealBlockedAppShield(blockedPkg, blockedName || blockedPkg);
+    void recordInterruption();
+  }, [blockedPkg, blockedName, blockedTs, presentRealBlockedAppShield, recordInterruption]);
+
+  useEffect(() => {
+    if (activeSession) {
+      hadActiveSessionRef.current = true;
+      return;
+    }
+    if (hadActiveSessionRef.current && lastCompletedSession) {
+      hadActiveSessionRef.current = false;
+      router.replace('/focus/completed');
+    }
+  }, [activeSession, lastCompletedSession]);
 
   // Support Android full-screen alarm deep-link: procrastistop://focus/active?taskId=...&autoStart=1
   useEffect(() => {
@@ -144,7 +189,6 @@ export default function ActiveFocusScreen() {
 
   const isSessionRunning = activeSession.status === 'active';
   const isPaused = activeSession.status === 'paused';
-  const selectedCount = blockerSettings.selectedApps.filter((a) => a.selected).length;
 
   const triggerHaptic = () => {
     if (Platform.OS !== 'web') {
@@ -174,6 +218,13 @@ export default function ActiveFocusScreen() {
 
   const handleSkipEarly = async () => {
     setEndModalVisible(false);
+    if (!canSkipAndRescheduleTask(linkedTask, Date.now())) {
+      showToast(
+        '1 hour or less remains before your deadline — Skip & Reschedule is locked.',
+        'warning',
+      );
+      return;
+    }
     const { rescheduledForIso, markedMissed } = await skipSessionAndReschedule();
     if (markedMissed || !rescheduledForIso) {
       showToast(
@@ -244,25 +295,6 @@ export default function ActiveFocusScreen() {
               ? 'Timer paused — your remaining seconds are safely persisted.'
               : 'Stay with your task. Switching apps will not lose your timer.'}
           </Text>
-
-          {/* Status Badges */}
-          <View style={styles.badgesRow}>
-            <View style={styles.statusChip}>
-              <AppIcon name="shield" size={14} color="#8ee6b9" />
-              <Text style={[Typography.small, styles.chipText]}>
-                {runtimeStatus === 'monitoring'
-                  ? `${selectedCount} apps restricted (sim)`
-                  : `Blocker ${runtimeStatus}`}
-              </Text>
-            </View>
-
-            <Pressable onPress={() => void handleTriggerCheckpoint()} style={styles.statusChip}>
-              <AppIcon name="camera" size={14} color="#ffc83d" />
-              <Text style={[Typography.small, styles.chipText]}>
-                {preferences.checkpointEnabled ? 'Checkpoint ready' : 'Optional check-in'}
-              </Text>
-            </Pressable>
-          </View>
 
           {/* Controls */}
           <View style={styles.controlsWrap}>
@@ -377,27 +409,6 @@ const styles = StyleSheet.create({
     color: 'rgba(255,255,255,0.72)',
     textAlign: 'center',
     maxWidth: 300,
-  },
-  badgesRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'center',
-    gap: Spacing.sm,
-    marginTop: Spacing.lg,
-  },
-  statusChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: Spacing.md,
-    paddingVertical: 7,
-    borderRadius: Radii.full,
-    backgroundColor: 'rgba(255,255,255,0.1)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.12)',
-  },
-  chipText: {
-    color: 'rgba(255,255,255,0.88)',
   },
   controlsWrap: {
     marginTop: Spacing.xxxl,

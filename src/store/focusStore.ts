@@ -1,7 +1,10 @@
 import { create } from 'zustand';
 
 import {
+  AWAY_ABANDON_TIMEOUT_MS,
+  canSkipAndRescheduleTask,
   formatTimeShort,
+  getLocalDateKey,
   SKIP_RESCHEDULE_DELAY_MS,
 } from '@/features/tasks/antiProcrastinationScheduler';
 import { focusRepository } from '@/repositories/focusRepository';
@@ -10,14 +13,19 @@ import {
   computeRemainingSeconds,
   sessionPersistence,
 } from '@/services/local/sessionPersistence';
+import { disableAlarmExitLock } from '@/services/native/focusExitLock';
 import {
   consumePendingSwipeKillEvent,
+  notifyAppBackgrounded,
+  notifyAppForegrounded,
   pauseLiveCountdownService,
   startLiveCountdownService,
   stopLiveCountdownService,
 } from '@/services/native/focusSessionService';
 import {
   cancelScheduledNotification,
+  clearStaleLastNotificationResponse,
+  dismissDeliveredNotifications,
   scheduleFocusCompletionNotification,
 } from '@/services/notifications/notificationService';
 import { useBlockerStore } from '@/store/blockerStore';
@@ -48,6 +56,8 @@ interface FocusState {
   hydrateFocus: () => Promise<void>;
   startSession: (params: StartSessionParams) => Promise<FocusSession>;
   tickDisplay: () => Promise<'completed' | 'ticking' | 'idle'>;
+  markAppBackgrounded: () => Promise<void>;
+  markAppForegrounded: () => Promise<void>;
   pauseSession: () => Promise<void>;
   resumeSession: () => Promise<void>;
   enterCheckpoint: () => Promise<void>;
@@ -73,6 +83,14 @@ interface FocusState {
     rescheduledForIso: string | null;
     markedMissed: boolean;
   }>;
+  missUntouchedAlarmAndReschedule: (
+    taskId: string | null,
+    taskTitle: string,
+    plannedDurationMinutes: number,
+  ) => Promise<{
+    session: FocusSession;
+    rescheduledForIso: string | null;
+  }>;
   cancelSession: () => Promise<FocusSession | null>;
   clearLastCompleted: () => void;
 }
@@ -83,6 +101,20 @@ function getLinkedTaskDeadlineMs(taskId: string | null): number | null {
   if (!task?.deadline) return null;
   const ms = new Date(task.deadline).getTime();
   return Number.isNaN(ms) ? null : ms;
+}
+
+function getActiveBlockedAppPackages(taskId: string | null): string[] {
+  const blockerSettings = useBlockerStore.getState().settings;
+  if (!blockerSettings.enabled || !blockerSettings.blockDuringFocus) {
+    return [];
+  }
+  const selected = blockerSettings.selectedApps
+    .filter((app) => app.selected)
+    .map((app) => app.packageName);
+  const taskSpecific = taskId
+    ? (useTaskStore.getState().tasks.find((t) => t.id === taskId)?.blockedAppPackages ?? [])
+    : [];
+  return Array.from(new Set([...selected, ...taskSpecific].filter(Boolean)));
 }
 
 export const useFocusStore = create<FocusState>((set, get) => ({
@@ -108,27 +140,29 @@ export const useFocusStore = create<FocusState>((set, get) => ({
         consumePendingSwipeKillEvent(),
       ]);
 
-      // Handle swipe-kill / app removal during an active focus session (onTaskRemoved)
+      // 1. Handle native termination events: swipe-kill (onTaskRemoved) OR 5-minute away timeout
       if (swipeKillEvent) {
+        await disableAlarmExitLock();
         await stopLiveCountdownService();
         const nowMs = Date.now();
         const terminatedMs = swipeKillEvent.terminatedAtMs || nowMs;
         const terminatedAtIso = new Date(terminatedMs).toISOString();
+        const isAwayTimeout = swipeKillEvent.reason === 'away_timeout';
         const candidateReschedMs =
           swipeKillEvent.rescheduledAtMs || terminatedMs + SKIP_RESCHEDULE_DELAY_MS;
 
         const linkedTaskId = swipeKillEvent.taskId || persisted?.session?.taskId || null;
         const deadlineMs = getLinkedTaskDeadlineMs(linkedTaskId);
-        // Past Due Date Cutoff: never reschedule +1h if now or +1h meets/exceeds task.dueDate
         const exceedsDueDate =
           Boolean(swipeKillEvent.pastDue) ||
           (deadlineMs !== null && (nowMs >= deadlineMs || candidateReschedMs >= deadlineMs));
 
-        const finalStatus = exceedsDueDate ? 'missed' : 'skipped';
+        const finalStatus = isAwayTimeout ? 'skipped' : exceedsDueDate ? 'missed' : 'skipped';
         const rescheduledAtIso = exceedsDueDate
           ? null
           : new Date(candidateReschedMs).toISOString();
 
+        let finalizedSession: FocusSession | null = null;
         if (persisted?.session) {
           await cancelScheduledNotification(persisted.completionNotificationId ?? null);
           const remaining = computeRemainingSeconds(
@@ -137,7 +171,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
             terminatedMs,
           );
           const actualSeconds = computeActualFocusSeconds(persisted.session, remaining);
-          await focusRepository.updateSession(persisted.session.id, {
+          finalizedSession = await focusRepository.updateSession(persisted.session.id, {
             status: finalStatus,
             endedAt: terminatedAtIso,
             actualFocusSeconds: actualSeconds,
@@ -151,7 +185,8 @@ export const useFocusStore = create<FocusState>((set, get) => ({
             await useTaskStore.getState().updateTask(linkedTaskId, {
               status: finalStatus,
               rescheduledStartAt: rescheduledAtIso,
-              lastAutoStartedDate: null,
+              lastSkippedAt: finalStatus === 'skipped' ? terminatedAtIso : undefined,
+              lastAutoStartedDate: getLocalDateKey(new Date(terminatedMs)),
             });
           }
         }
@@ -161,9 +196,13 @@ export const useFocusStore = create<FocusState>((set, get) => ({
         useSettingsStore
           .getState()
           .showToast(
-            rescheduledAtIso
-              ? `App was closed during focus — marked Skipped & rescheduled for ${formatTimeShort(new Date(rescheduledAtIso))}.`
-              : 'App was closed during focus past due cutoff — marked Missed (no +1h retry).',
+            isAwayTimeout
+              ? rescheduledAtIso
+                ? `Away from ProcrastiStop for 5 min — marked Skipped & rescheduled for ${formatTimeShort(new Date(rescheduledAtIso))}.`
+                : 'Away from ProcrastiStop for 5 min — session ended and marked Skipped.'
+              : rescheduledAtIso
+                ? `App was closed during focus — marked Skipped & rescheduled for ${formatTimeShort(new Date(rescheduledAtIso))}.`
+                : 'App was closed during focus past due cutoff — marked Missed (no +1h retry).',
             'warning',
           );
 
@@ -175,6 +214,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
           remainingSeconds: 0,
           checkpointTriggered: false,
           completionNotificationId: null,
+          lastCompletedSession: finalizedSession,
           lastSkippedRescheduledAt: rescheduledAtIso,
           loading: false,
         });
@@ -203,12 +243,83 @@ export const useFocusStore = create<FocusState>((set, get) => ({
         remainingSeconds: savedRemaining,
         checkpointTriggered,
         completionNotificationId = null,
+        awaySinceMs = null,
       } = persisted;
 
       if (session.status === 'active' && endTimestampMs !== null) {
-        const recalculated = computeRemainingSeconds(endTimestampMs, savedRemaining);
+        const nowMs = Date.now();
+
+        // 2. Enforce 5 consecutive minutes away timeout BEFORE completion check
+        if (awaySinceMs && nowMs - awaySinceMs >= AWAY_ABANDON_TIMEOUT_MS) {
+          const terminatedMs = awaySinceMs + AWAY_ABANDON_TIMEOUT_MS;
+          const terminatedAtIso = new Date(terminatedMs).toISOString();
+          await cancelScheduledNotification(completionNotificationId);
+          await stopLiveCountdownService();
+
+          const remainingAtAbandon = computeRemainingSeconds(
+            endTimestampMs,
+            savedRemaining,
+            terminatedMs,
+          );
+          const actualSeconds = computeActualFocusSeconds(session, remainingAtAbandon);
+          const skippedSession = await focusRepository.updateSession(session.id, {
+            status: 'skipped',
+            endedAt: terminatedAtIso,
+            actualFocusSeconds: actualSeconds,
+          });
+          await sessionPersistence.clear();
+
+          const deadlineMs = getLinkedTaskDeadlineMs(session.taskId);
+          const candidateReschedMs = terminatedMs + SKIP_RESCHEDULE_DELAY_MS;
+          const exceedsDueDate =
+            deadlineMs !== null && (nowMs >= deadlineMs || candidateReschedMs >= deadlineMs);
+          const rescheduledAtIso = exceedsDueDate
+            ? null
+            : new Date(candidateReschedMs).toISOString();
+
+          if (session.taskId) {
+            const exists = useTaskStore.getState().tasks.some((t) => t.id === session.taskId);
+            if (exists) {
+              await useTaskStore.getState().updateTask(session.taskId, {
+                status: 'skipped',
+                rescheduledStartAt: rescheduledAtIso,
+                lastSkippedAt: terminatedAtIso,
+                lastAutoStartedDate: getLocalDateKey(new Date(terminatedMs)),
+              });
+            }
+          }
+
+          await useBlockerStore.getState().syncWithSession('skipped');
+          const refreshed = await focusRepository.getSessions();
+          useSettingsStore
+            .getState()
+            .showToast(
+              rescheduledAtIso
+                ? `Away from ProcrastiStop for 5 min — marked Skipped & rescheduled for ${formatTimeShort(new Date(rescheduledAtIso))}.`
+                : 'Away from ProcrastiStop for 5 min — session ended and marked Skipped.',
+              'warning',
+            );
+
+          set({
+            sessions: refreshed,
+            checkpoints,
+            activeSession: null,
+            endTimestampMs: null,
+            remainingSeconds: 0,
+            checkpointTriggered: false,
+            completionNotificationId: null,
+            lastCompletedSession: skippedSession,
+            lastSkippedRescheduledAt: rescheduledAtIso,
+            loading: false,
+          });
+          return;
+        }
+
+        // 3. Normal countdown completion check when returning within 5 minutes
+        const recalculated = computeRemainingSeconds(endTimestampMs, savedRemaining, nowMs);
         if (recalculated <= 0) {
           await cancelScheduledNotification(completionNotificationId);
+          await disableAlarmExitLock();
           await stopLiveCountdownService();
           const completedSession = await focusRepository.updateSession(session.id, {
             status: 'completed',
@@ -237,6 +348,17 @@ export const useFocusStore = create<FocusState>((set, get) => ({
           ...session,
           actualFocusSeconds: updatedActual,
         };
+
+        if (awaySinceMs) {
+          await sessionPersistence.save({
+            ...persisted,
+            session: hydratedSession,
+            remainingSeconds: recalculated,
+            lastSavedAtMs: nowMs,
+            awaySinceMs: null,
+          });
+        }
+
         await startLiveCountdownService({
           sessionId: hydratedSession.id,
           taskId: hydratedSession.taskId,
@@ -244,7 +366,10 @@ export const useFocusStore = create<FocusState>((set, get) => ({
           endTimestampMs,
           plannedSeconds: hydratedSession.plannedDurationMinutes * 60,
           deadlineMs: getLinkedTaskDeadlineMs(hydratedSession.taskId),
+          blockedPackages: getActiveBlockedAppPackages(hydratedSession.taskId),
         });
+        await notifyAppForegrounded();
+
         set({
           sessions,
           checkpoints,
@@ -285,6 +410,10 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       await get().cancelSession();
     }
 
+    await disableAlarmExitLock();
+    await dismissDeliveredNotifications();
+    await clearStaleLastNotificationResponse();
+
     const nowMs = Date.now();
     const startedAt = new Date(nowMs).toISOString();
     const totalSeconds = plannedDurationMinutes * 60;
@@ -320,7 +449,10 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       lastSavedAtMs: nowMs,
       checkpointTriggered: false,
       completionNotificationId,
+      awaySinceMs: null,
     });
+
+    const blockedPackages = getActiveBlockedAppPackages(active.taskId);
 
     await startLiveCountdownService({
       sessionId: active.id,
@@ -329,6 +461,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       endTimestampMs,
       plannedSeconds: totalSeconds,
       deadlineMs: getLinkedTaskDeadlineMs(active.taskId),
+      blockedPackages,
     });
 
     set((state) => ({
@@ -348,6 +481,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
         void useTaskStore.getState().updateTask(taskId, {
           status: 'in_progress',
           rescheduledStartAt: null,
+          lastSkippedAt: null,
         });
       }
     }
@@ -381,6 +515,38 @@ export const useFocusStore = create<FocusState>((set, get) => ({
     return 'ticking';
   },
 
+  markAppBackgrounded: async () => {
+    const {
+      activeSession,
+      endTimestampMs,
+      remainingSeconds,
+      checkpointTriggered,
+      completionNotificationId,
+    } = get();
+    if (!activeSession || activeSession.status !== 'active' || endTimestampMs === null) {
+      return;
+    }
+
+    const nowMs = Date.now();
+    const existing = await sessionPersistence.load();
+    const awaySinceMs = existing?.awaySinceMs ?? nowMs;
+
+    await sessionPersistence.save({
+      session: activeSession,
+      endTimestampMs,
+      remainingSeconds: computeRemainingSeconds(endTimestampMs, remainingSeconds, nowMs),
+      lastSavedAtMs: nowMs,
+      checkpointTriggered,
+      completionNotificationId,
+      awaySinceMs,
+    });
+    await notifyAppBackgrounded();
+  },
+
+  markAppForegrounded: async () => {
+    await notifyAppForegrounded();
+  },
+
   pauseSession: async () => {
     const {
       activeSession,
@@ -410,6 +576,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       lastSavedAtMs: nowMs,
       checkpointTriggered,
       completionNotificationId: null,
+      awaySinceMs: null,
     });
 
     await pauseLiveCountdownService(preciseRemaining);
@@ -434,6 +601,9 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       return;
     }
 
+    await disableAlarmExitLock();
+    await dismissDeliveredNotifications();
+
     const nowMs = Date.now();
     const safeRemaining = Math.max(1, remainingSeconds);
     const endTimestampMs = nowMs + safeRemaining * 1000;
@@ -454,6 +624,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       lastSavedAtMs: nowMs,
       checkpointTriggered,
       completionNotificationId,
+      awaySinceMs: null,
     });
 
     await startLiveCountdownService({
@@ -463,6 +634,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       endTimestampMs,
       plannedSeconds: updated.plannedDurationMinutes * 60,
       deadlineMs: getLinkedTaskDeadlineMs(updated.taskId),
+      blockedPackages: getActiveBlockedAppPackages(updated.taskId),
     });
 
     set((state) => ({
@@ -501,6 +673,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       lastSavedAtMs: nowMs,
       checkpointTriggered: true,
       completionNotificationId: null,
+      awaySinceMs: null,
     });
 
     await pauseLiveCountdownService(preciseRemaining);
@@ -549,6 +722,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       lastSavedAtMs: Date.now(),
       checkpointTriggered,
       completionNotificationId,
+      awaySinceMs: null,
     });
 
     set((state) => ({
@@ -589,6 +763,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       lastSavedAtMs: Date.now(),
       checkpointTriggered,
       completionNotificationId,
+      awaySinceMs: null,
     });
 
     set((state) => ({
@@ -602,6 +777,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
     if (!activeSession) return null;
 
     await cancelScheduledNotification(completionNotificationId);
+    await disableAlarmExitLock();
     await stopLiveCountdownService();
 
     const nowMs = Date.now();
@@ -640,10 +816,22 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       return { session: null, rescheduledForIso: null, markedMissed: false };
     }
 
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const linkedTask = activeSession.taskId
+      ? (useTaskStore.getState().tasks.find((t) => t.id === activeSession.taskId) ?? null)
+      : null;
+
+    // Guardrail: do not allow skipping when <= 1 hour remains before deadline
+    if (!canSkipAndRescheduleTask(linkedTask, nowMs)) {
+      return { session: null, rescheduledForIso: null, markedMissed: false };
+    }
+
     await cancelScheduledNotification(completionNotificationId);
+    await disableAlarmExitLock();
+    await clearStaleLastNotificationResponse();
     await stopLiveCountdownService();
 
-    const nowMs = Date.now();
     const preciseRemaining =
       activeSession.status === 'active'
         ? computeRemainingSeconds(endTimestampMs, remainingSeconds, nowMs)
@@ -660,24 +848,20 @@ export const useFocusStore = create<FocusState>((set, get) => ({
 
     const resultSession = await focusRepository.updateSession(activeSession.id, {
       status: finalStatus,
-      endedAt: new Date(nowMs).toISOString(),
+      endedAt: nowIso,
       actualFocusSeconds,
     });
 
     await sessionPersistence.clear();
     await useBlockerStore.getState().syncWithSession(finalStatus);
 
-    if (activeSession.taskId) {
-      const taskExists = useTaskStore
-        .getState()
-        .tasks.some((t) => t.id === activeSession.taskId);
-      if (taskExists) {
-        await useTaskStore.getState().updateTask(activeSession.taskId, {
-          status: finalStatus,
-          rescheduledStartAt: rescheduledForIso,
-          lastAutoStartedDate: null,
-        });
-      }
+    if (activeSession.taskId && linkedTask) {
+      await useTaskStore.getState().updateTask(activeSession.taskId, {
+        status: finalStatus,
+        rescheduledStartAt: rescheduledForIso,
+        lastSkippedAt: finalStatus === 'skipped' ? nowIso : undefined,
+        lastAutoStartedDate: getLocalDateKey(new Date(nowMs)),
+      });
     }
 
     set((state) => ({
@@ -695,13 +879,22 @@ export const useFocusStore = create<FocusState>((set, get) => ({
   },
 
   skipTaskBeforeStart: async (taskId, taskTitle, plannedDurationMinutes) => {
-    await stopLiveCountdownService();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
+    const linkedTask = taskId
+      ? (useTaskStore.getState().tasks.find((t) => t.id === taskId) ?? null)
+      : null;
+
+    await disableAlarmExitLock();
+    await clearStaleLastNotificationResponse();
+    await stopLiveCountdownService();
+
     const deadlineMs = getLinkedTaskDeadlineMs(taskId);
     const candidateReschedMs = nowMs + SKIP_RESCHEDULE_DELAY_MS;
+    const withinFinalHour = !canSkipAndRescheduleTask(linkedTask, nowMs);
     const exceedsDueDate =
-      deadlineMs !== null && (nowMs >= deadlineMs || candidateReschedMs >= deadlineMs);
+      withinFinalHour ||
+      (deadlineMs !== null && (nowMs >= deadlineMs || candidateReschedMs >= deadlineMs));
 
     const finalStatus = exceedsDueDate ? 'missed' : 'skipped';
     const rescheduledForIso = exceedsDueDate ? null : new Date(candidateReschedMs).toISOString();
@@ -720,15 +913,13 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       completedCheckpointCount: 0,
     });
 
-    if (taskId) {
-      const taskExists = useTaskStore.getState().tasks.some((t) => t.id === taskId);
-      if (taskExists) {
-        await useTaskStore.getState().updateTask(taskId, {
-          status: finalStatus,
-          rescheduledStartAt: rescheduledForIso,
-          lastAutoStartedDate: null,
-        });
-      }
+    if (taskId && linkedTask) {
+      await useTaskStore.getState().updateTask(taskId, {
+        status: finalStatus,
+        rescheduledStartAt: rescheduledForIso,
+        lastSkippedAt: finalStatus === 'skipped' ? nowIso : nowIso,
+        lastAutoStartedDate: getLocalDateKey(new Date(nowMs)),
+      });
     }
 
     set((state) => ({
@@ -740,11 +931,59 @@ export const useFocusStore = create<FocusState>((set, get) => ({
     return { session: resultSession, rescheduledForIso, markedMissed: exceedsDueDate };
   },
 
+  missUntouchedAlarmAndReschedule: async (taskId, taskTitle, plannedDurationMinutes) => {
+    await disableAlarmExitLock();
+    await clearStaleLastNotificationResponse();
+    await stopLiveCountdownService();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const deadlineMs = getLinkedTaskDeadlineMs(taskId);
+    const candidateReschedMs = nowMs + SKIP_RESCHEDULE_DELAY_MS;
+    const exceedsDueDate =
+      deadlineMs !== null && (nowMs >= deadlineMs || candidateReschedMs >= deadlineMs);
+
+    const rescheduledForIso = exceedsDueDate ? null : new Date(candidateReschedMs).toISOString();
+
+    const resultSession = await focusRepository.createSession({
+      taskId,
+      taskTitleSnapshot: taskTitle || 'Scheduled Focus Session',
+      plannedDurationMinutes,
+      actualFocusSeconds: 0,
+      startedAt: nowIso,
+      endedAt: nowIso,
+      status: 'missed',
+      pauseCount: 0,
+      interruptionCount: 0,
+      checkpointCount: 0,
+      completedCheckpointCount: 0,
+    });
+
+    if (taskId) {
+      const taskExists = useTaskStore.getState().tasks.some((t) => t.id === taskId);
+      if (taskExists) {
+        await useTaskStore.getState().updateTask(taskId, {
+          status: 'missed',
+          rescheduledStartAt: rescheduledForIso,
+          lastAutoStartedDate: getLocalDateKey(new Date(nowMs)),
+        });
+      }
+    }
+
+    set((state) => ({
+      sessions: [resultSession, ...state.sessions],
+      lastCompletedSession: resultSession,
+      lastSkippedRescheduledAt: rescheduledForIso,
+    }));
+
+    return { session: resultSession, rescheduledForIso };
+  },
+
   cancelSession: async () => {
     const { activeSession, endTimestampMs, remainingSeconds, completionNotificationId } = get();
     if (!activeSession) return null;
 
     await cancelScheduledNotification(completionNotificationId);
+    await disableAlarmExitLock();
     await stopLiveCountdownService();
 
     const nowMs = Date.now();
