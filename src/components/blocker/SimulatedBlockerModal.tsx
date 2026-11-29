@@ -2,6 +2,7 @@ import { Modal, StyleSheet, Text, View } from 'react-native';
 
 import { Radii, Shadows, Spacing, Typography } from '@/constants/theme';
 import { useAppTheme } from '@/hooks/useAppTheme';
+import { blockerBridge } from '@/services/native/blockerBridge';
 import { formatCountdown } from '@/utils/date';
 import { AppIcon } from '../ui/AppIcon';
 import { PrimaryButton } from '../ui/PrimaryButton';
@@ -29,6 +30,7 @@ export function SimulatedBlockerModal({
   onEmergencyExit,
 }: SimulatedBlockerModalProps) {
   const palette = useAppTheme();
+  const isNativeReal = blockerBridge.isNativeModuleAvailable();
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onReturnToFocus}>
@@ -44,9 +46,22 @@ export function SimulatedBlockerModal({
             <AppIcon name="shield" size={36} color={palette.accentMint} />
           </View>
 
-          <View style={[styles.simPill, { backgroundColor: palette.warningSoft }]}>
-            <Text style={[Typography.small, { color: palette.warningText, fontWeight: '700' }]}>
-              Frontend Simulation Preview
+          <View
+            style={[
+              styles.simPill,
+              { backgroundColor: isNativeReal ? palette.sageTint : palette.warningSoft },
+            ]}
+          >
+            <Text
+              style={[
+                Typography.small,
+                {
+                  color: isNativeReal ? palette.accentMint : palette.warningText,
+                  fontWeight: '700',
+                },
+              ]}
+            >
+              {isNativeReal ? 'App Blocked Shield Active' : 'Frontend Simulation Preview'}
             </Text>
           </View>
 
@@ -98,8 +113,9 @@ export function SimulatedBlockerModal({
           </View>
 
           <Text style={[Typography.small, styles.footnote, { color: palette.textMuted }]}>
-            Target package: {packageName}. Real OS-level interception on Android requires the Stage 2
-            native Kotlin Usage Access & Overlay service.
+            {isNativeReal
+              ? `Restricted package: ${packageName}. Active session blocking stays enforced until your focus timer finishes.`
+              : `Target package: ${packageName}. Real OS-level interception runs automatically on Android APK builds.`}
           </Text>
         </View>
       </View>

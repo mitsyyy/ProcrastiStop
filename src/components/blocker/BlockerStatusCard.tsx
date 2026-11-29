@@ -3,6 +3,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { getPermissionStatusLabel } from '@/features/app-blocker/blockerMeta';
 import { useAppTheme } from '@/hooks/useAppTheme';
+import { blockerBridge } from '@/services/native/blockerBridge';
 import type { BlockerPermissionStatus } from '@/types/blocker';
 import { AppIcon } from '../ui/AppIcon';
 
@@ -24,6 +25,7 @@ export function BlockerStatusCard({
   onCycleDemoState,
 }: BlockerStatusCardProps) {
   const palette = useAppTheme();
+  const isNativeReal = blockerBridge.isNativeModuleAvailable();
 
   const statusColors =
     status === 'granted'
@@ -43,7 +45,7 @@ export function BlockerStatusCard({
         <View style={styles.titleBlock}>
           <Text style={[Typography.bodySemiBold, { color: palette.text }]}>{title}</Text>
           <Text style={[Typography.small, { color: palette.textMuted }]}>
-            Simulated Android permission
+            {isNativeReal ? 'Android System Permission' : 'Simulated Android permission'}
           </Text>
         </View>
         <View style={[styles.badge, { backgroundColor: statusColors.bg }]}>
@@ -65,12 +67,12 @@ export function BlockerStatusCard({
             style={[styles.actionBtn, { backgroundColor: palette.sageTint }]}
           >
             <Text style={[Typography.small, { color: palette.accentMint, fontWeight: '700' }]}>
-              Simulate Grant
+              {isNativeReal ? 'Grant in Android Settings' : 'Simulate Grant'}
             </Text>
           </Pressable>
         ) : null}
 
-        {onCycleDemoState ? (
+        {!isNativeReal && onCycleDemoState ? (
           <Pressable
             onPress={onCycleDemoState}
             style={[
