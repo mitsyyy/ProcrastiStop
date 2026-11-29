@@ -16,6 +16,7 @@ const REQUIRED_ANDROID_PERMISSIONS = [
   'android.permission.USE_EXACT_ALARM',
   'android.permission.USE_FULL_SCREEN_INTENT',
   'android.permission.SYSTEM_ALERT_WINDOW',
+  'android.permission.PACKAGE_USAGE_STATS',
   'android.permission.FOREGROUND_SERVICE',
   'android.permission.FOREGROUND_SERVICE_SPECIAL_USE',
   'android.permission.WAKE_LOCK',
@@ -177,44 +178,342 @@ function buildKotlinForegroundServiceSource(packageName, scheme) {
   return `package ${packageName}
 
 import android.app.AlarmManager
+import android.app.AppOpsManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process
+import android.os.SystemClock
+import android.provider.Settings
+import android.telecom.TelecomManager
 import android.util.Log
 import androidx.core.app.AlarmManagerCompat
 import androidx.core.app.NotificationCompat
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.modules.core.DeviceEventManagerModule
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArraySet
+
+/**
+ * Play-Protect-safe Digital Wellbeing App Blocker engine driven by FocusSessionForegroundService
+ * (350ms UsageStatsManager polling + SYSTEM_ALERT_WINDOW shield). Strictly protects system
+ * launcher, dialer/emergency calls, Settings, SystemUI, IME keyboards, and ProcrastiStop.
+ */
+object FocusAppBlockerEngine {
+  @Volatile var isBlockingActive: Boolean = false
+  val blockedPackages = CopyOnWriteArraySet<String>()
+
+  @Volatile var reactContextRef: ReactApplicationContext? = null
+  @Volatile var pendingBlockedPackage: String? = null
+  @Volatile var pendingBlockedAppName: String? = null
+  @Volatile var pendingBlockedTimestampMs: Long = 0L
+
+  @Volatile private var lastInterceptedPkg: String = ""
+  @Volatile private var lastInterceptedElapsedMs: Long = 0L
+  @Volatile private var lastKnownForegroundPkg: String = ""
+
+  private val KNOWN_APP_LABELS = mapOf(
+    "com.instagram.android" to "Instagram",
+    "com.zhiliaoapp.musically" to "TikTok",
+    "com.ss.android.ugc.trill" to "TikTok",
+    "com.google.android.youtube" to "YouTube",
+    "com.twitter.android" to "X (Twitter)",
+    "com.facebook.katana" to "Facebook",
+    "com.facebook.orca" to "Messenger",
+    "com.reddit.frontpage" to "Reddit",
+    "com.discord" to "Discord",
+    "com.snapchat.android" to "Snapchat",
+    "com.netflix.mediaclient" to "Netflix",
+    "tv.twitch.android.app" to "Twitch",
+    "com.pinterest" to "Pinterest",
+    "com.threads.android" to "Threads",
+    "com.barinsta.android" to "Threads",
+    "com.spotify.music" to "Spotify"
+  )
+
+  private val STATIC_PROTECTED_PACKAGES = setOf(
+    "android",
+    "com.android.systemui",
+    "com.android.settings",
+    "com.android.phone",
+    "com.android.server.telecom",
+    "com.android.incallui",
+    "com.android.dialer",
+    "com.google.android.dialer",
+    "com.samsung.android.dialer",
+    "com.samsung.android.incallui",
+    "com.android.emergency",
+    "com.google.android.permissioncontroller",
+    "com.android.permissioncontroller",
+    "com.google.android.packageinstaller",
+    "com.android.packageinstaller"
+  )
+
+  fun hasUsageStatsPermission(context: Context): Boolean {
+    return try {
+      val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
+      val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        appOps.unsafeCheckOpNoThrow(
+          AppOpsManager.OPSTR_GET_USAGE_STATS,
+          Process.myUid(),
+          context.packageName
+        )
+      } else {
+        @Suppress("DEPRECATION")
+        appOps.checkOpNoThrow(
+          AppOpsManager.OPSTR_GET_USAGE_STATS,
+          Process.myUid(),
+          context.packageName
+        )
+      }
+      mode == AppOpsManager.MODE_ALLOWED
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun updateBlockedPackages(packages: Collection<String>, active: Boolean) {
+    blockedPackages.clear()
+    for (pkg in packages) {
+      val clean = pkg.trim()
+      if (clean.isNotEmpty()) {
+        blockedPackages.add(clean)
+      }
+    }
+    isBlockingActive = active && blockedPackages.isNotEmpty()
+    if (!isBlockingActive) {
+      lastKnownForegroundPkg = ""
+    }
+  }
+
+  fun clear() {
+    isBlockingActive = false
+    blockedPackages.clear()
+    lastKnownForegroundPkg = ""
+  }
+
+  private fun isProtectedPackage(context: Context, pkg: String): Boolean {
+    if (pkg.isEmpty() || pkg == context.packageName) return true
+    if (STATIC_PROTECTED_PACKAGES.contains(pkg)) return true
+    if (pkg.contains(" emergency", ignoreCase = true) || pkg.endsWith(".emergency")) return true
+    if (pkg.contains("incallui", ignoreCase = true)) return true
+
+    try {
+      // Never block default Home launcher
+      val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+      val homeResolve = context.packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+      val launcherPkg = homeResolve?.activityInfo?.packageName
+      if (!launcherPkg.isNullOrEmpty() && launcherPkg == pkg) return true
+    } catch (_: Exception) {
+    }
+
+    try {
+      // Never block default phone dialer
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+        val dialerPkg = telecom?.defaultDialerPackage
+        if (!dialerPkg.isNullOrEmpty() && dialerPkg == pkg) return true
+      }
+    } catch (_: Exception) {
+    }
+
+    try {
+      // Never block active soft keyboard / IME
+      val defaultIme = Settings.Secure.getString(
+        context.contentResolver,
+        Settings.Secure.DEFAULT_INPUT_METHOD
+      )
+      if (!defaultIme.isNullOrEmpty() && defaultIme.startsWith("\$pkg/")) return true
+    } catch (_: Exception) {
+    }
+
+    return false
+  }
+
+  private fun resolveFriendlyAppName(context: Context, pkg: String): String {
+    KNOWN_APP_LABELS[pkg]?.let { return it }
+    return try {
+      val appInfo = context.packageManager.getApplicationInfo(pkg, 0)
+      context.packageManager.getApplicationLabel(appInfo).toString()
+    } catch (_: Exception) {
+      val tail = pkg.substringAfterLast('.').replaceFirstChar {
+        if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString()
+      }
+      tail.ifEmpty { pkg }
+    }
+  }
+
+  fun pollForegroundAndIntercept(context: Context, scheme: String) {
+    if (
+      !isBlockingActive ||
+      blockedPackages.isEmpty() ||
+      !FocusSessionForegroundService.isSessionRunning ||
+      FocusSessionForegroundService.isSessionPaused
+    ) {
+      return
+    }
+    if (!hasUsageStatsPermission(context)) return
+
+    try {
+      val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return
+      val now = System.currentTimeMillis()
+      val events = usm.queryEvents(now - 10_000L, now)
+      val event = UsageEvents.Event()
+      var latestResumedPkg: String? = null
+      var latestTimestamp = 0L
+
+      while (events.hasNextEvent()) {
+        events.getNextEvent(event)
+        val isForegroundEvent =
+          event.eventType == UsageEvents.Event.ACTIVITY_RESUMED ||
+            @Suppress("DEPRECATION") (event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND)
+        if (isForegroundEvent && !event.packageName.isNullOrEmpty() && event.timeStamp >= latestTimestamp) {
+          latestTimestamp = event.timeStamp
+          latestResumedPkg = event.packageName
+        }
+      }
+
+      if (!latestResumedPkg.isNullOrEmpty()) {
+        lastKnownForegroundPkg = latestResumedPkg
+      } else if (lastKnownForegroundPkg.isEmpty()) {
+        val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - 120_000L, now)
+        val recentStat = stats
+          ?.filter { !it.packageName.isNullOrEmpty() && it.lastTimeUsed > 0L }
+          ?.maxByOrNull { it.lastTimeUsed }
+        if (recentStat != null && now - recentStat.lastTimeUsed <= 15_000L) {
+          lastKnownForegroundPkg = recentStat.packageName
+        }
+      }
+
+      val candidate = lastKnownForegroundPkg
+      if (candidate.isNotEmpty()) {
+        interceptIfBlocked(context, candidate, scheme)
+      }
+    } catch (e: Exception) {
+      Log.w("FocusAppBlocker", "UsageStats poll skipped: \${e.message}")
+    }
+  }
+
+  fun interceptIfBlocked(context: Context, foregroundPkg: String, scheme: String) {
+    if (
+      !isBlockingActive ||
+      !FocusSessionForegroundService.isSessionRunning ||
+      FocusSessionForegroundService.isSessionPaused
+    ) {
+      return
+    }
+    if (isProtectedPackage(context, foregroundPkg)) {
+      if (foregroundPkg == context.packageName) {
+        lastKnownForegroundPkg = foregroundPkg
+      }
+      return
+    }
+    if (!blockedPackages.contains(foregroundPkg)) {
+      return
+    }
+
+    val nowElapsed = SystemClock.elapsedRealtime()
+    if (foregroundPkg == lastInterceptedPkg && nowElapsed - lastInterceptedElapsedMs < 850L) {
+      return
+    }
+    lastInterceptedPkg = foregroundPkg
+    lastInterceptedElapsedMs = nowElapsed
+    lastKnownForegroundPkg = context.packageName
+
+    val appLabel = resolveFriendlyAppName(context, foregroundPkg)
+
+    val nowWall = System.currentTimeMillis()
+    pendingBlockedPackage = foregroundPkg
+    pendingBlockedAppName = appLabel
+    pendingBlockedTimestampMs = nowWall
+
+    // Emit immediate JS event so ActiveFocusScreen shows the App Blocked Shield
+    val rc = reactContextRef
+    if (rc != null && rc.hasActiveReactInstance()) {
+      try {
+        val payload = Arguments.createMap().apply {
+          putString("packageName", foregroundPkg)
+          putString("appName", appLabel)
+          putDouble("timestampMs", nowWall.toDouble())
+        }
+        rc.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+          .emit("FocusAppBlockedEvent", payload)
+      } catch (_: Exception) {
+      }
+    }
+
+    // Immediately bring ProcrastiStop's App Blocked Shield over the restricted app
+    val shieldUri = Uri.Builder()
+      .scheme(scheme)
+      .authority("focus")
+      .appendPath("active")
+      .appendQueryParameter("blockedPkg", foregroundPkg)
+      .appendQueryParameter("blockedName", appLabel)
+      .appendQueryParameter("blockedTs", nowWall.toString())
+      .build()
+
+    val shieldIntent = Intent(Intent.ACTION_VIEW, shieldUri).apply {
+      setPackage(context.packageName)
+      addFlags(
+        Intent.FLAG_ACTIVITY_NEW_TASK or
+          Intent.FLAG_ACTIVITY_CLEAR_TOP or
+          Intent.FLAG_ACTIVITY_SINGLE_TOP or
+          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+      )
+    }
+
+    Handler(Looper.getMainLooper()).post {
+      try {
+        context.startActivity(shieldIntent)
+      } catch (e: Exception) {
+        Log.w("FocusAppBlocker", "Overlay shield startActivity failed: \${e.message}")
+      }
+    }
+  }
+}
 
 /**
  * Foreground service that:
- * 1) Displays a persistent live-updating countdown timer notification when user switches apps.
- * 2) Detects explicit swipe-kill from Recent Tasks via onTaskRemoved(), immediately marking
- *    the active session/task as Skipped (+1h) OR Missed (past due cutoff) and arming native
- *    +55m warning & +60m alarm triggers strictly before task dueDate.
+ * 1) Displays a persistent silent live-updating countdown timer notification.
+ * 2) Polls UsageStatsManager every 350ms while active to enforce real App Blocking.
+ * 3) Auto-ends abandoned sessions as Skipped after 5 consecutive minutes away.
+ * 4) Detects swipe-kill via onTaskRemoved(), marking Skipped (+1h) or Missed (past due).
  */
 class FocusSessionForegroundService : Service() {
   companion object {
+    @Volatile var isSessionRunning: Boolean = false
+    @Volatile var isSessionPaused: Boolean = false
+
     const val CHANNEL_ID = "procrastistop-live-timer"
     const val ALERT_CHANNEL_ID = "procrastistop-reminders"
     const val NOTIFICATION_ID = 4102
     const val SKIP_NOTICE_ID = 4109
     const val PREFS_NAME = "procrastistop_swipe_kill_prefs"
+    const val AWAY_TIMEOUT_MS = 5L * 60L * 1000L
+    const val BLOCKER_POLL_INTERVAL_MS = 350L
 
     const val ACTION_START = "com.procrastistop.action.START_TIMER"
     const val ACTION_PAUSE = "com.procrastistop.action.PAUSE_TIMER"
     const val ACTION_STOP = "com.procrastistop.action.STOP_TIMER"
+    const val ACTION_APP_BACKGROUNDED = "com.procrastistop.action.APP_BACKGROUNDED"
+    const val ACTION_APP_FOREGROUNDED = "com.procrastistop.action.APP_FOREGROUNDED"
+    const val ACTION_UPDATE_BLOCKER = "com.procrastistop.action.UPDATE_BLOCKER"
 
     const val EXTRA_SESSION_ID = "sessionId"
     const val EXTRA_TASK_ID = "taskId"
@@ -223,6 +522,8 @@ class FocusSessionForegroundService : Service() {
     const val EXTRA_REMAINING_SECONDS = "remainingSeconds"
     const val EXTRA_PLANNED_SECONDS = "plannedSeconds"
     const val EXTRA_DEADLINE_MS = "deadlineMs"
+    const val EXTRA_BLOCKED_PACKAGES = "blockedPackages"
+    const val EXTRA_BLOCKER_ACTIVE = "blockerActive"
   }
 
   private val handler = Handler(Looper.getMainLooper())
@@ -235,11 +536,18 @@ class FocusSessionForegroundService : Service() {
   private var pausedRemainingSeconds: Int = 0
   private var plannedSeconds: Int = 2700
   private var deadlineMs: Long = 0L
+  @Volatile private var awaySinceMs: Long = 0L
 
   private val tickRunnable = object : Runnable {
     override fun run() {
       if (!isTrackingActive || isPaused) return
-      val remainingSec = ((endTimestampMs - System.currentTimeMillis()) / 1000L).toInt()
+      val nowMs = System.currentTimeMillis()
+      if (awaySinceMs > 0L && nowMs - awaySinceMs >= AWAY_TIMEOUT_MS) {
+        handleAbandonedSession(nowMs = nowMs, reason = "away_timeout")
+        stopServiceCleanly()
+        return
+      }
+      val remainingSec = ((endTimestampMs - nowMs) / 1000L).toInt()
       if (remainingSec <= 0) {
         stopServiceCleanly()
         return
@@ -247,6 +555,14 @@ class FocusSessionForegroundService : Service() {
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       nm.notify(NOTIFICATION_ID, buildLiveNotification(remainingSec, false))
       handler.postDelayed(this, 1000L)
+    }
+  }
+
+  private val blockerPollRunnable = object : Runnable {
+    override fun run() {
+      if (!isTrackingActive || isPaused) return
+      FocusAppBlockerEngine.pollForegroundAndIntercept(applicationContext, "${scheme}")
+      handler.postDelayed(this, BLOCKER_POLL_INTERVAL_MS)
     }
   }
 
@@ -266,25 +582,59 @@ class FocusSessionForegroundService : Service() {
         endTimestampMs = intent.getLongExtra(EXTRA_END_MS, 0L)
         plannedSeconds = intent.getIntExtra(EXTRA_PLANNED_SECONDS, 2700).coerceAtLeast(60)
         deadlineMs = intent.getLongExtra(EXTRA_DEADLINE_MS, 0L)
+        val initialBlocked = intent.getStringArrayListExtra(EXTRA_BLOCKED_PACKAGES) ?: arrayListOf()
+        FocusAppBlockerEngine.updateBlockedPackages(initialBlocked, initialBlocked.isNotEmpty())
+        FocusExitLockController.releaseLock(applicationContext)
+
         isTrackingActive = true
         isPaused = false
+        awaySinceMs = 0L
+        isSessionRunning = true
+        isSessionPaused = false
+
+        try {
+          val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+          nm.cancel(9202)
+        } catch (_: Exception) {
+        }
 
         val initialRemaining = ((endTimestampMs - System.currentTimeMillis()) / 1000L)
           .toInt()
           .coerceAtLeast(1)
         startInForeground(buildLiveNotification(initialRemaining, false))
         handler.removeCallbacks(tickRunnable)
+        handler.removeCallbacks(blockerPollRunnable)
         handler.postDelayed(tickRunnable, 1000L)
+        handler.postDelayed(blockerPollRunnable, BLOCKER_POLL_INTERVAL_MS)
       }
 
       ACTION_PAUSE -> {
         if (isTrackingActive) {
           isPaused = true
+          isSessionPaused = true
+          awaySinceMs = 0L
           pausedRemainingSeconds = intent.getIntExtra(EXTRA_REMAINING_SECONDS, 0).coerceAtLeast(0)
           handler.removeCallbacks(tickRunnable)
+          handler.removeCallbacks(blockerPollRunnable)
           val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
           nm.notify(NOTIFICATION_ID, buildLiveNotification(pausedRemainingSeconds, true))
         }
+      }
+
+      ACTION_UPDATE_BLOCKER -> {
+        val pkgs = intent.getStringArrayListExtra(EXTRA_BLOCKED_PACKAGES) ?: arrayListOf()
+        val active = intent.getBooleanExtra(EXTRA_BLOCKER_ACTIVE, false)
+        FocusAppBlockerEngine.updateBlockedPackages(pkgs, active)
+      }
+
+      ACTION_APP_BACKGROUNDED -> {
+        if (isTrackingActive && !isPaused && awaySinceMs == 0L) {
+          awaySinceMs = System.currentTimeMillis()
+        }
+      }
+
+      ACTION_APP_FOREGROUNDED -> {
+        awaySinceMs = 0L
       }
 
       ACTION_STOP -> {
@@ -292,6 +642,82 @@ class FocusSessionForegroundService : Service() {
       }
     }
     return START_NOT_STICKY
+  }
+
+  private fun handleAbandonedSession(nowMs: Long, reason: String) {
+    try {
+      val rescheduledAtMs = nowMs + 60L * 60L * 1000L
+      val preWarnAtMs = rescheduledAtMs - 5L * 60L * 1000L
+      val exceedsDueDate =
+        deadlineMs > 0L && (nowMs >= deadlineMs || rescheduledAtMs >= deadlineMs)
+      val isAwayTimeout = reason == "away_timeout"
+
+      getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().apply {
+        putBoolean("pending", true)
+        putString("reason", reason)
+        putString("sessionId", sessionId)
+        putString("taskId", taskId)
+        putString("taskTitle", taskTitle)
+        putLong("terminatedAtMs", nowMs)
+        putLong("rescheduledAtMs", if (exceedsDueDate) 0L else rescheduledAtMs)
+        putBoolean("pastDue", exceedsDueDate)
+        commit()
+      }
+
+      ensureAlertChannel()
+      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+      if (exceedsDueDate) {
+        val title = if (isAwayTimeout) "Session marked Skipped" else "Session marked Missed"
+        val body = if (isAwayTimeout) {
+          "\\"\$taskTitle\\" ended after 5 minutes away from ProcrastiStop."
+        } else {
+          "\\"\$taskTitle\\" was closed near/past its due date. Alarms cancelled."
+        }
+        val notice = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+          .setSmallIcon(applicationInfo.icon)
+          .setContentTitle(title)
+          .setContentText(body)
+          .setPriority(NotificationCompat.PRIORITY_HIGH)
+          .setAutoCancel(true)
+          .build()
+        nm.notify(SKIP_NOTICE_ID, notice)
+      } else {
+        scheduleNativeAlarm(
+          triggerAtMs = preWarnAtMs,
+          kind = SwipeKillAlarmReceiver.KIND_PRE_WARNING,
+          requestCode = 9101
+        )
+        scheduleNativeAlarm(
+          triggerAtMs = rescheduledAtMs,
+          kind = SwipeKillAlarmReceiver.KIND_AUTO_START,
+          requestCode = 9102
+        )
+
+        val nextLabel = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(rescheduledAtMs))
+        val shortText = if (isAwayTimeout) {
+          "\\"\$taskTitle\\" ended after 5 min away — marked Skipped & rescheduled for \$nextLabel (+1 hr)."
+        } else {
+          "\\"\$taskTitle\\" was closed early and auto-rescheduled for \$nextLabel (+1 hr)."
+        }
+        val bigText = if (isAwayTimeout) {
+          "You stayed away from ProcrastiStop for 5 consecutive minutes during \\"\$taskTitle\\". It has been marked Skipped (not Completed) and rescheduled for \$nextLabel."
+        } else {
+          "You closed ProcrastiStop during \\"\$taskTitle\\". It has been marked Skipped (not Completed) and rescheduled for \$nextLabel with a 5-min warning & alarm."
+        }
+        val notice = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+          .setSmallIcon(applicationInfo.icon)
+          .setContentTitle("Session marked Skipped")
+          .setContentText(shortText)
+          .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
+          .setPriority(NotificationCompat.PRIORITY_HIGH)
+          .setAutoCancel(true)
+          .build()
+        nm.notify(SKIP_NOTICE_ID, notice)
+      }
+    } catch (e: Exception) {
+      Log.e("FocusSessionService", "Auto-skip termination failed: \${e.message}", e)
+    }
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
@@ -305,68 +731,7 @@ class FocusSessionForegroundService : Service() {
     val stillIncomplete = isPaused || endTimestampMs > nowMs + 2000L
 
     if (stillIncomplete) {
-      try {
-        val rescheduledAtMs = nowMs + 60L * 60L * 1000L
-        val preWarnAtMs = rescheduledAtMs - 5L * 60L * 1000L
-        val exceedsDueDate =
-          deadlineMs > 0L && (nowMs >= deadlineMs || rescheduledAtMs >= deadlineMs)
-
-        // Persist swipe-kill record so JS reconciles session & task state on next open
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().apply {
-          putBoolean("pending", true)
-          putString("sessionId", sessionId)
-          putString("taskId", taskId)
-          putString("taskTitle", taskTitle)
-          putLong("terminatedAtMs", nowMs)
-          putLong("rescheduledAtMs", if (exceedsDueDate) 0L else rescheduledAtMs)
-          putBoolean("pastDue", exceedsDueDate)
-          commit()
-        }
-
-        ensureAlertChannel()
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-        if (exceedsDueDate) {
-          // Past Due Date Cutoff: cancel alarms permanently and mark Missed (zero +1h retries)
-          val notice = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
-            .setSmallIcon(applicationInfo.icon)
-            .setContentTitle("Session marked Missed")
-            .setContentText("\\"\$taskTitle\\" was closed near/past its due date. Alarms cancelled.")
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .build()
-          nm.notify(SKIP_NOTICE_ID, notice)
-        } else {
-          // Schedule native +55m pre-session warning and +60m full-screen AI Camera Gate alarm
-          scheduleNativeAlarm(
-            triggerAtMs = preWarnAtMs,
-            kind = SwipeKillAlarmReceiver.KIND_PRE_WARNING,
-            requestCode = 9101
-          )
-          scheduleNativeAlarm(
-            triggerAtMs = rescheduledAtMs,
-            kind = SwipeKillAlarmReceiver.KIND_AUTO_START,
-            requestCode = 9102
-          )
-
-          val nextLabel = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(rescheduledAtMs))
-          val notice = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
-            .setSmallIcon(applicationInfo.icon)
-            .setContentTitle("Session marked Skipped")
-            .setContentText("\\"\$taskTitle\\" was closed early and auto-rescheduled for \$nextLabel (+1 hr).")
-            .setStyle(
-              NotificationCompat.BigTextStyle().bigText(
-                "You closed ProcrastiStop during \\"\$taskTitle\\". It has been marked Skipped (not Completed) and rescheduled for \$nextLabel with a 5-min warning & alarm."
-              )
-            )
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .build()
-          nm.notify(SKIP_NOTICE_ID, notice)
-        }
-      } catch (e: Exception) {
-        Log.e("FocusSessionService", "Swipe-kill auto-skip failed: \${e.message}", e)
-      }
+      handleAbandonedSession(nowMs = nowMs, reason = "swipe_kill")
     }
 
     stopServiceCleanly()
@@ -387,13 +752,7 @@ class FocusSessionForegroundService : Service() {
     val canExact =
       Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
     if (canExact) {
-      val launch = packageManager.getLaunchIntentForPackage(packageName)
-      val showIntent = if (launch != null) {
-        PendingIntent.getActivity(this, 0, launch, flags)
-      } else {
-        null
-      }
-      alarmManager.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAtMs, showIntent), pending)
+      AlarmManagerCompat.setExactAndAllowWhileIdle(alarmManager, AlarmManager.RTC_WAKEUP, triggerAtMs, pending)
     } else {
       AlarmManagerCompat.setAndAllowWhileIdle(alarmManager, AlarmManager.RTC_WAKEUP, triggerAtMs, pending)
     }
@@ -414,7 +773,13 @@ class FocusSessionForegroundService : Service() {
   private fun stopServiceCleanly() {
     isTrackingActive = false
     isPaused = false
+    awaySinceMs = 0L
+    isSessionRunning = false
+    isSessionPaused = false
+    FocusAppBlockerEngine.clear()
+    FocusExitLockController.releaseLock(applicationContext)
     handler.removeCallbacks(tickRunnable)
+    handler.removeCallbacks(blockerPollRunnable)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
       stopForeground(STOP_FOREGROUND_REMOVE)
     } else {
@@ -425,7 +790,12 @@ class FocusSessionForegroundService : Service() {
   }
 
   override fun onDestroy() {
+    isSessionRunning = false
+    isSessionPaused = false
+    awaySinceMs = 0L
+    FocusAppBlockerEngine.clear()
     handler.removeCallbacks(tickRunnable)
+    handler.removeCallbacks(blockerPollRunnable)
     super.onDestroy()
   }
 
@@ -1699,10 +2069,12 @@ class FocusLiveCameraViewManager : SimpleViewManager<FocusLiveCameraView>() {
 `;
 }
 
-function buildKotlinNativeModulesSource(packageName) {
+function buildKotlinNativeModulesSource(packageName, scheme) {
   return `package ${packageName}
 
+import android.app.Activity
 import android.app.AlarmManager
+import android.app.Application
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
@@ -1714,10 +2086,15 @@ import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.facebook.react.ReactPackage
 import com.facebook.react.bridge.Arguments
@@ -1726,15 +2103,14 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.uimanager.ViewManager
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.label.ImageLabeling
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import java.io.File
+import java.lang.ref.WeakReference
 
-/**
- * Native Android OS permission bridge (Display Over Apps, Exact Alarms, Full-Screen Intents).
- */
 /**
  * Coordinates Play-Protect-safe Home/Recents Foreground Re-Anchor Lock during the bounded
  * automatic session alarm window (max 65s safety auto-expiry). Guarantees immediate release on
@@ -1930,6 +2306,126 @@ class FocusExitLockModule(
   }
 }
 
+/**
+ * Real Android App Blocker native module (UsageStatsManager + Overlay bridge).
+ */
+class FocusAppBlockerModule(
+  private val reactContext: ReactApplicationContext
+) : ReactContextBaseJavaModule(reactContext) {
+
+  init {
+    FocusAppBlockerEngine.reactContextRef = reactContext
+  }
+
+  override fun getName(): String = "FocusAppBlocker"
+
+  @ReactMethod
+  fun hasUsageStatsPermission(promise: Promise) {
+    promise.resolve(FocusAppBlockerEngine.hasUsageStatsPermission(reactContext))
+  }
+
+  @ReactMethod
+  fun canDrawOverlays(promise: Promise) {
+    val allowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(reactContext)
+    promise.resolve(allowed)
+  }
+
+  @ReactMethod
+  fun openUsageAccessSettings(promise: Promise) {
+    try {
+      val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+        data = Uri.parse("package:\${reactContext.packageName}")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      try {
+        reactContext.startActivity(intent)
+      } catch (_: Exception) {
+        val fallback = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        reactContext.startActivity(fallback)
+      }
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.resolve(false)
+    }
+  }
+
+  @ReactMethod
+  fun openOverlaySettings(promise: Promise) {
+    try {
+      val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        Intent(
+          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+          Uri.parse("package:\${reactContext.packageName}")
+        )
+      } else {
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+          data = Uri.parse("package:\${reactContext.packageName}")
+        }
+      }
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      reactContext.startActivity(intent)
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.resolve(false)
+    }
+  }
+
+  @ReactMethod
+  fun setBlockedApps(packages: ReadableArray, active: Boolean, promise: Promise) {
+    try {
+      val list = ArrayList<String>()
+      for (i in 0 until packages.size()) {
+        val pkg = packages.getString(i)?.trim()
+        if (!pkg.isNullOrEmpty()) {
+          list.add(pkg)
+        }
+      }
+      FocusAppBlockerEngine.reactContextRef = reactContext
+      FocusAppBlockerEngine.updateBlockedPackages(list, active)
+
+      if (FocusSessionForegroundService.isSessionRunning) {
+        val intent = Intent(reactContext, FocusSessionForegroundService::class.java).apply {
+          action = FocusSessionForegroundService.ACTION_UPDATE_BLOCKER
+          putStringArrayListExtra(FocusSessionForegroundService.EXTRA_BLOCKED_PACKAGES, list)
+          putExtra(FocusSessionForegroundService.EXTRA_BLOCKER_ACTIVE, active)
+        }
+        reactContext.startService(intent)
+      }
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.resolve(false)
+    }
+  }
+
+  @ReactMethod
+  fun clearBlockedApps(promise: Promise) {
+    FocusAppBlockerEngine.clear()
+    promise.resolve(true)
+  }
+
+  @ReactMethod
+  fun consumePendingBlockedEvent(promise: Promise) {
+    val pkg = FocusAppBlockerEngine.pendingBlockedPackage
+    if (pkg.isNullOrEmpty()) {
+      promise.resolve(null)
+      return
+    }
+    val map = Arguments.createMap().apply {
+      putString("packageName", pkg)
+      putString("appName", FocusAppBlockerEngine.pendingBlockedAppName ?: pkg)
+      putDouble("timestampMs", FocusAppBlockerEngine.pendingBlockedTimestampMs.toDouble())
+    }
+    FocusAppBlockerEngine.pendingBlockedPackage = null
+    FocusAppBlockerEngine.pendingBlockedAppName = null
+    promise.resolve(map)
+  }
+}
+
+/**
+ * Native Android OS permission bridge (Display Over Apps, Exact Alarms, Full-Screen Intents).
+ */
 class FocusOverlayPermissionModule(
   private val reactContext: ReactApplicationContext
 ) : ReactContextBaseJavaModule(reactContext) {
@@ -2040,7 +2536,7 @@ class FocusOverlayPermissionModule(
 }
 
 /**
- * Fallback single-shot offline Google ML Kit Image Labeling bridge with center ROI crop.
+ * Fallback single-shot offline vision bridge with center ROI crop.
  * Immediately deletes temp photo after inference for privacy (imagePath: null).
  */
 class FocusVisionModule(
@@ -2090,7 +2586,7 @@ class FocusVisionModule(
       }
 
       val options = ImageLabelerOptions.Builder()
-        .setConfidenceThreshold(0.42f)
+        .setConfidenceThreshold(0.45f)
         .build()
       val labeler = ImageLabeling.getClient(options)
 
@@ -2124,7 +2620,7 @@ class FocusVisionModule(
 
 /**
  * Native Android Alarm Audio + Vibration loop played on USAGE_ALARM while the AI Camera Gate
- * prompts the user to hover over their required work item.
+ * prompts the user to scan their required work item.
  */
 class FocusAlarmAudioModule(
   private val reactContext: ReactApplicationContext
@@ -2214,7 +2710,7 @@ class FocusAlarmAudioModule(
 
 /**
  * Native bridge controlling FocusSessionForegroundService (live background countdown +
- * onTaskRemoved swipe-kill recovery with Past Due Date Cutoff).
+ * 500ms App Blocker + 5-min away timeout + onTaskRemoved swipe-kill recovery).
  */
 class FocusSessionServiceModule(
   private val reactContext: ReactApplicationContext
@@ -2230,9 +2726,18 @@ class FocusSessionServiceModule(
     endTimestampMs: Double,
     plannedSeconds: Int,
     deadlineMs: Double,
+    blockedPackages: ReadableArray?,
     promise: Promise
   ) {
     try {
+      val pkgList = ArrayList<String>()
+      if (blockedPackages != null) {
+        for (i in 0 until blockedPackages.size()) {
+          val p = blockedPackages.getString(i)?.trim()
+          if (!p.isNullOrEmpty()) pkgList.add(p)
+        }
+      }
+      FocusAppBlockerEngine.reactContextRef = reactContext
       val intent = Intent(reactContext, FocusSessionForegroundService::class.java).apply {
         action = FocusSessionForegroundService.ACTION_START
         putExtra(FocusSessionForegroundService.EXTRA_SESSION_ID, sessionId)
@@ -2241,6 +2746,7 @@ class FocusSessionServiceModule(
         putExtra(FocusSessionForegroundService.EXTRA_END_MS, endTimestampMs.toLong())
         putExtra(FocusSessionForegroundService.EXTRA_PLANNED_SECONDS, plannedSeconds)
         putExtra(FocusSessionForegroundService.EXTRA_DEADLINE_MS, deadlineMs.toLong())
+        putStringArrayListExtra(FocusSessionForegroundService.EXTRA_BLOCKED_PACKAGES, pkgList)
       }
       ContextCompat.startForegroundService(reactContext, intent)
       promise.resolve(true)
@@ -2277,6 +2783,40 @@ class FocusSessionServiceModule(
   }
 
   @ReactMethod
+  fun notifyAppBackgrounded(promise: Promise) {
+    try {
+      if (!FocusSessionForegroundService.isSessionRunning) {
+        promise.resolve(false)
+        return
+      }
+      val intent = Intent(reactContext, FocusSessionForegroundService::class.java).apply {
+        action = FocusSessionForegroundService.ACTION_APP_BACKGROUNDED
+      }
+      reactContext.startService(intent)
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.resolve(false)
+    }
+  }
+
+  @ReactMethod
+  fun notifyAppForegrounded(promise: Promise) {
+    try {
+      if (!FocusSessionForegroundService.isSessionRunning) {
+        promise.resolve(false)
+        return
+      }
+      val intent = Intent(reactContext, FocusSessionForegroundService::class.java).apply {
+        action = FocusSessionForegroundService.ACTION_APP_FOREGROUNDED
+      }
+      reactContext.startService(intent)
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.resolve(false)
+    }
+  }
+
+  @ReactMethod
   fun consumePendingSwipeKillEvent(promise: Promise) {
     try {
       val prefs = reactContext.getSharedPreferences(
@@ -2291,12 +2831,12 @@ class FocusSessionServiceModule(
         putString("sessionId", prefs.getString("sessionId", "") ?: "")
         putString("taskId", prefs.getString("taskId", "") ?: "")
         putString("taskTitle", prefs.getString("taskTitle", "") ?: "")
+        putString("reason", prefs.getString("reason", "swipe_kill") ?: "swipe_kill")
         putDouble("terminatedAtMs", prefs.getLong("terminatedAtMs", 0L).toDouble())
         putDouble("rescheduledAtMs", prefs.getLong("rescheduledAtMs", 0L).toDouble())
         putBoolean("pastDue", prefs.getBoolean("pastDue", false))
       }
       prefs.edit().clear().apply()
-      // Cancel backup native swipe-kill alarms so JS notification sync takes over without duplicates
       try {
         val alarmManager = reactContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
         val flags =
@@ -2324,6 +2864,7 @@ class FocusOverlayPermissionPackage : ReactPackage {
     listOf(
       FocusOverlayPermissionModule(reactContext),
       FocusExitLockModule(reactContext),
+      FocusAppBlockerModule(reactContext),
       FocusVisionModule(reactContext),
       FocusAlarmAudioModule(reactContext),
       FocusSessionServiceModule(reactContext)
@@ -2343,9 +2884,13 @@ function ensurePermission(manifest, permissionName) {
     (entry) => entry?.$?.['android:name'] === permissionName,
   );
   if (!exists) {
-    manifest['uses-permission'].push({
+    const entry = {
       $: { 'android:name': permissionName },
-    });
+    };
+    if (permissionName === 'android.permission.PACKAGE_USAGE_STATS') {
+      entry.$['tools:ignore'] = 'ProtectedPermissions';
+    }
+    manifest['uses-permission'].push(entry);
   }
 }
 
@@ -2395,9 +2940,12 @@ module.exports = function withFocusAlarm(config) {
     return modConfig;
   });
 
-  // 2. AndroidManifest permissions, MainActivity flags, foreground service & alarm receivers
+  // 2. AndroidManifest permissions, MainActivity flags, foreground service & receivers
   config = withAndroidManifest(config, (modConfig) => {
     const manifest = modConfig.modResults.manifest;
+    if (manifest.$ && !manifest.$['xmlns:tools']) {
+      manifest.$['xmlns:tools'] = 'http://schemas.android.com/tools';
+    }
 
     for (const permission of REQUIRED_ANDROID_PERMISSIONS) {
       ensurePermission(manifest, permission);

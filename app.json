@@ -13,6 +13,7 @@
     },
     "android": {
       "package": "com.procrastistop.app",
+      "versionCode": 4,
       "adaptiveIcon": {
         "backgroundColor": "#0a3127",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
@@ -27,6 +28,7 @@
         "android.permission.USE_EXACT_ALARM",
         "android.permission.USE_FULL_SCREEN_INTENT",
         "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.PACKAGE_USAGE_STATS",
         "android.permission.FOREGROUND_SERVICE",
         "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
         "android.permission.WAKE_LOCK",
@@ -77,9 +79,9 @@
         }
       },
       "eas": {
-        "projectId": "739d6646-5894-4450-813d-831a6d0d57aa"
+        "projectId": "abb13d76-ca1f-4b01-ba60-782083deee5f"
       }
     },
-    "owner": "ichzi"
+    "owner": "elaichi"
   }
 }

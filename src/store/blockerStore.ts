@@ -28,6 +28,7 @@ interface BlockerState {
   demoBlockedAppModal: DemoBlockedModalState | null;
 
   hydrateBlocker: () => Promise<void>;
+  refreshPermissions: () => Promise<BlockerPermissionsState>;
   toggleBlockerEnabled: (enabled: boolean) => Promise<void>;
   toggleBlockDuringFocus: (blockDuringFocus: boolean) => Promise<void>;
   toggleEmergencyExit: (allowEmergencyExit: boolean) => Promise<void>;
@@ -35,6 +36,7 @@ interface BlockerState {
   requestPermission: (kind: BlockerPermissionKind) => Promise<BlockerPermissionStatus>;
   cyclePermissionDemoState: (kind: BlockerPermissionKind) => Promise<void>;
   syncWithSession: (sessionStatus: SessionStatus | null) => Promise<void>;
+  presentRealBlockedAppShield: (packageName: string, appName: string) => void;
   triggerSimulatedBlockedApp: (packageName?: string, displayName?: string) => Promise<boolean>;
   dismissBlockedAppModal: () => void;
 }
@@ -67,13 +69,23 @@ export const useBlockerStore = create<BlockerState>((set, get) => ({
     }
   },
 
+  refreshPermissions: async () => {
+    const permissions = await blockerBridge.getPermissions();
+    set({ permissions });
+    return permissions;
+  },
+
   toggleBlockerEnabled: async (enabled) => {
     const next: BlockedAppSettings = { ...get().settings, enabled };
     set({ settings: next });
     await settingsRepository.updateBlockedApps(next);
     if (!enabled) {
       const runtimeStatus = await blockerBridge.deactivateBlocker();
-      set({ runtimeStatus, statusMessage: 'App restriction simulation disabled.' });
+      set({ runtimeStatus, statusMessage: 'App restriction disabled.' });
+    } else if (get().runtimeStatus === 'monitoring' && next.blockDuringFocus) {
+      const activePackages = next.selectedApps.filter((a) => a.selected).map((a) => a.packageName);
+      const res = await blockerBridge.activateBlocker(activePackages);
+      set({ runtimeStatus: res.runtimeStatus, statusMessage: res.message });
     }
   },
 
@@ -81,6 +93,10 @@ export const useBlockerStore = create<BlockerState>((set, get) => ({
     const next: BlockedAppSettings = { ...get().settings, blockDuringFocus };
     set({ settings: next });
     await settingsRepository.updateBlockedApps(next);
+    if (!blockDuringFocus && get().runtimeStatus === 'monitoring') {
+      const runtimeStatus = await blockerBridge.deactivateBlocker();
+      set({ runtimeStatus, statusMessage: 'Restriction paused for this session.' });
+    }
   },
 
   toggleEmergencyExit: async (allowEmergencyExit) => {
@@ -99,6 +115,11 @@ export const useBlockerStore = create<BlockerState>((set, get) => ({
     };
     set({ settings: next });
     await settingsRepository.updateBlockedApps(next);
+    if (get().runtimeStatus === 'monitoring' && next.enabled && next.blockDuringFocus) {
+      const activePackages = next.selectedApps.filter((a) => a.selected).map((a) => a.packageName);
+      const res = await blockerBridge.activateBlocker(activePackages);
+      set({ runtimeStatus: res.runtimeStatus, statusMessage: res.message });
+    }
   },
 
   requestPermission: async (kind) => {
@@ -142,7 +163,23 @@ export const useBlockerStore = create<BlockerState>((set, get) => ({
     }
 
     const runtimeStatus = await blockerBridge.deactivateBlocker();
-    set({ runtimeStatus, statusMessage: 'Restriction simulation inactive.' });
+    set({ runtimeStatus, statusMessage: 'Restriction inactive.' });
+  },
+
+  presentRealBlockedAppShield: (packageName, appName) => {
+    const matched = get().settings.selectedApps.find((a) => a.packageName === packageName);
+    const resolvedName =
+      matched?.displayName ||
+      (appName && appName !== packageName ? appName : '') ||
+      packageName;
+    set({
+      demoBlockedAppModal: {
+        visible: true,
+        appName: resolvedName,
+        packageName,
+        reason: `Blocked by ProcrastiStop during your active focus session.`,
+      },
+    });
   },
 
   triggerSimulatedBlockedApp: async (packageName, displayName) => {

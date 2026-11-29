@@ -21,6 +21,7 @@ import { BLOCKER_PERMISSION_DETAILS } from '@/features/app-blocker/blockerMeta';
 import { useReminders } from '@/features/notifications/useReminders';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import { useFocusTicker } from '@/hooks/useFocusTicker';
+import { blockerBridge } from '@/services/native/blockerBridge';
 import {
   checkOverlayPermissionStatus,
   openDisplayOverAppsSettings,
@@ -71,6 +72,7 @@ export default function FocusHubScreen() {
         getNotificationPermissionState(),
         checkOverlayPermissionStatus(),
         syncScheduledPreSessionAndNudgeNotifications(tasks, preferences, activeSession),
+        useBlockerStore.getState().refreshPermissions(),
       ]);
       const count = await getScheduledNotificationsCount();
       if (active) {
@@ -204,25 +206,44 @@ export default function FocusHubScreen() {
             </View>
           </Card>
 
-          {/* Simulated App Blocker Section */}
+          {/* Android App Blocker Section */}
           <View style={styles.section}>
             <SectionHeader
               title="Android App Blocker"
-              eyebrow="Frontend Simulation · Stage 1"
+              eyebrow={
+                blockerBridge.isNativeModuleAvailable()
+                  ? 'Real Runtime Shield · Active'
+                  : 'Frontend Simulation · Preview'
+              }
               rightMeta={`${selectedCount} selected`}
             />
 
             <View
               style={[
                 styles.honestBanner,
-                { backgroundColor: palette.warningSoft, borderColor: palette.warning },
+                {
+                  backgroundColor: blockerBridge.isNativeModuleAvailable()
+                    ? palette.sageTint
+                    : palette.warningSoft,
+                  borderColor: blockerBridge.isNativeModuleAvailable()
+                    ? palette.accentMint
+                    : palette.warning,
+                },
               ]}
             >
-              <AppIcon name="shield" size={18} color={palette.warningText} />
+              <AppIcon
+                name="shield"
+                size={18}
+                color={
+                  blockerBridge.isNativeModuleAvailable()
+                    ? palette.accentMint
+                    : palette.warningText
+                }
+              />
               <Text style={[Typography.small, { color: palette.textSecondary, flex: 1 }]}>
-                Expo JavaScript cannot block other Android apps at the OS level. This module
-                persists your blocked-app selections and simulates Android permissions and the
-                interception overlay before Stage 2 Kotlin integration.
+                {blockerBridge.isNativeModuleAvailable()
+                  ? 'Grant Usage Access and Display Over Other Apps below so ProcrastiStop automatically shields selected distracting apps during active focus sessions.'
+                  : 'Select distracting Android apps below. Real OS-level UsageStats + Overlay app blocking activates automatically inside your built Android APK.'}
               </Text>
             </View>
 
@@ -233,7 +254,7 @@ export default function FocusHubScreen() {
                     Enable distraction guard
                   </Text>
                   <Text style={[Typography.small, { color: palette.textMuted }]}>
-                    Status: {runtimeStatus} (simulated)
+                    Status: {runtimeStatus}
                   </Text>
                 </View>
                 <ToggleSwitch
