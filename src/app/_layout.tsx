@@ -17,7 +17,7 @@ import { router, Stack, usePathname } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useRef } from 'react';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { Toast } from '@/components/ui/Toast';
@@ -33,11 +33,16 @@ import { useAppTheme } from '@/hooks/useAppTheme';
 import { useAutoSessionEscalation } from '@/hooks/useAutoSessionEscalation';
 import { readJsonItem, writeJsonItem } from '@/services/local/storage';
 import {
+  consumePendingBlockedAppEvent,
+  subscribeToBlockedAppInterceptions,
+} from '@/services/native/blockerBridge';
+import {
   clearStaleLastNotificationResponse,
   configureNotificationHandler,
   dismissDeliveredNotifications,
   ensureAndroidNotificationChannel,
 } from '@/services/notifications/notificationService';
+import { useBlockerStore } from '@/store/blockerStore';
 import { useFocusStore } from '@/store/focusStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useTaskStore } from '@/store/taskStore';
@@ -180,6 +185,46 @@ export default function RootLayout() {
       '*{scrollbar-width:none;-ms-overflow-style:none;}*::-webkit-scrollbar{display:none;width:0;height:0;}button:focus,[role="button"]:focus{outline:none;}';
     document.head.appendChild(styleEl);
   }, []);
+
+  // Version 9 Item #8: Listen for real native Android App Blocker interceptions and immediately
+  // present the App Blocked Shield over the active focus timer.
+  useEffect(() => {
+    if (!ready || Platform.OS !== 'android') return;
+
+    const handleInterception = (pkg: string, appName: string) => {
+      const session = useFocusStore.getState().activeSession;
+      if (!session || session.status !== 'active') return;
+      useBlockerStore.getState().presentRealBlockedAppShield(pkg, appName);
+      void useFocusStore.getState().recordInterruption();
+      if (!(pathnameRef.current || '').startsWith('/focus/active')) {
+        router.replace('/focus/active');
+      }
+    };
+
+    const sub = subscribeToBlockedAppInterceptions((evt) => {
+      handleInterception(evt.packageName, evt.appName);
+    });
+
+    const checkPending = () => {
+      void consumePendingBlockedAppEvent().then((evt) => {
+        if (evt) {
+          handleInterception(evt.packageName, evt.appName);
+        }
+      });
+    };
+    checkPending();
+
+    const appSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        checkPending();
+      }
+    });
+
+    return () => {
+      sub.remove();
+      appSub.remove();
+    };
+  }, [ready]);
 
   // Handle cold-start notification launch without ever replaying already-skipped notifications
   useEffect(() => {
