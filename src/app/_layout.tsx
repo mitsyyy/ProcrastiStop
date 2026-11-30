@@ -42,7 +42,7 @@ import {
   subscribeToBlockedAppInterceptions,
   subscribeToEmergencyUnblockEvents,
 } from '@/services/native/blockerBridge';
-import { clearPendingAlarmIntent } from '@/services/native/focusExitLock';
+import { clearPendingAlarmIntent, disableAlarmExitLock } from '@/services/native/focusExitLock';
 import {
   clearStaleLastNotificationResponse,
   configureNotificationHandler,
@@ -80,6 +80,10 @@ export default function RootLayout() {
 
   useEffect(() => {
     pathnameRef.current = pathname;
+    // Anti-trap safety guardrail: exit lock must NEVER remain active outside AI Camera Gate
+    if (!pathname.startsWith('/focus/checkpoint')) {
+      void disableAlarmExitLock();
+    }
   }, [pathname]);
 
   const ready = (fontsLoaded || Boolean(fontError)) && hydrated;
@@ -540,13 +544,13 @@ export default function RootLayout() {
         <Stack.Screen name="(auth)/register" />
         <Stack.Screen name="(auth)/permissions" />
         <Stack.Screen name="(tabs)" />
-        <Stack.Screen name="admin/index" options={{ gestureEnabled: false }} />
+        <Stack.Screen name="admin/index" />
         <Stack.Screen name="tasks/create" />
         <Stack.Screen name="tasks/[taskId]" />
         <Stack.Screen name="tasks/edit/[taskId]" />
         <Stack.Screen name="focus/setup" />
         <Stack.Screen name="focus/active" />
-        <Stack.Screen name="focus/checkpoint" options={{ gestureEnabled: false }} />
+        <Stack.Screen name="focus/checkpoint" />
         <Stack.Screen name="focus/completed" />
       </Stack>
       <Toast />
