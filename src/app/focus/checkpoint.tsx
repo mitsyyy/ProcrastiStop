@@ -33,6 +33,8 @@ import {
   formatUnskippableWindowLabel,
   getLocalDateKey,
   getTaskSessionDurationMinutes,
+  isTaskClosedOrTerminal,
+  isTaskPastDue,
 } from '@/features/tasks/antiProcrastinationScheduler';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import {
@@ -40,6 +42,7 @@ import {
   stopFocusAlarmSound,
 } from '@/services/native/focusAlarmAudio';
 import {
+  clearPendingAlarmIntent,
   disableAlarmExitLock,
   enableAlarmExitLock,
   suppressExitLockForPermissionDialog,
@@ -127,6 +130,7 @@ export default function CameraCheckpointScreen() {
   const [alarmRinging, setAlarmRinging] = useState(isAlarmMode);
   const [consecutiveMatches, setConsecutiveMatches] = useState(0);
   const [verified, setVerified] = useState(false);
+  const [exitHandled, setExitHandled] = useState(false);
   const [liveEval, setLiveEval] = useState<LiveFrameEvaluation | null>(null);
   const [cameraInstanceKey, setCameraInstanceKey] = useState(0);
   const [isScreenFocused, setIsScreenFocused] = useState(true);
@@ -218,6 +222,7 @@ export default function CameraCheckpointScreen() {
     const resetTimer = setTimeout(() => {
       setConsecutiveMatches(0);
       setVerified(false);
+      setExitHandled(false);
       setLiveEval(null);
       setMountError(null);
       setTorchEnabled(false);
@@ -244,17 +249,59 @@ export default function CameraCheckpointScreen() {
     return () => sub.remove();
   }, [getPermission]);
 
+  // Fix 1: Detect stale/already-skipped alarm intents (e.g. reopened from Android Recents)
+  const isStaleSkippedAlarm = useMemo(() => {
+    if (!isAlarmMode || !linkedTask || verified || exitHandled) return false;
+    if (isTaskClosedOrTerminal(linkedTask, nowClockMs) || isTaskPastDue(linkedTask, nowClockMs)) {
+      return true;
+    }
+    if (linkedTask.rescheduledStartAt) {
+      const nextMs = new Date(linkedTask.rescheduledStartAt).getTime();
+      if (!Number.isNaN(nextMs) && nextMs > nowClockMs) return true;
+    }
+    if (linkedTask.status === 'skipped') {
+      return true;
+    }
+    return false;
+  }, [isAlarmMode, linkedTask, verified, exitHandled, nowClockMs]);
+
+  useEffect(() => {
+    if (!isStaleSkippedAlarm) return;
+    allowExitRef.current = true;
+    const nextMs = linkedTask?.rescheduledStartAt
+      ? new Date(linkedTask.rescheduledStartAt).getTime()
+      : 0;
+    void (async () => {
+      await stopFocusAlarmSound();
+      await disableAlarmExitLock();
+      await clearPendingAlarmIntent(linkedTask?.id ?? null, Number.isNaN(nextMs) ? 0 : nextMs);
+      await clearStaleLastNotificationResponse();
+      if (router.canDismiss()) {
+        router.dismissAll();
+      }
+      router.replace('/(tabs)/home');
+    })();
+  }, [isStaleSkippedAlarm, linkedTask?.id, linkedTask?.rescheduledStartAt]);
+
   // Version 9 Item #7: Activate Android Screen Pinning + Home/Recents Foreground Re-Anchor Lock
   // during automatic session alarms, and ALWAYS release cleanly on unmount/verification/skip.
   useEffect(() => {
-    if (!isAlarmMode || !isScreenFocused || verified || !permission?.granted) {
+    if (!isAlarmMode || isStaleSkippedAlarm || !isScreenFocused || verified || !permission?.granted) {
       return;
     }
     void enableAlarmExitLock(linkedTask?.id ?? null, targetItem);
     return () => {
       void disableAlarmExitLock();
     };
-  }, [isAlarmMode, isScreenFocused, verified, permission?.granted, linkedTask?.id, targetItem]);
+  }, [
+    isAlarmMode,
+    isStaleSkippedAlarm,
+    isScreenFocused,
+    verified,
+    permission?.granted,
+    linkedTask?.id,
+    targetItem,
+  ]);
 
   // Track active camera hover time on AI Camera Gate; unlock Skip button strictly after 30 seconds
   const isCameraHoverActive =
@@ -281,13 +328,13 @@ export default function CameraCheckpointScreen() {
 
   // Play native looping alarm sound + vibration while waiting for scan on auto-start alarm
   useEffect(() => {
-    if (!isAlarmMode) return;
+    if (!isAlarmMode || isStaleSkippedAlarm) return;
     lastUserTouchAtRef.current = Date.now();
     void startFocusAlarmSound();
     return () => {
       void stopFocusAlarmSound();
     };
-  }, [isAlarmMode]);
+  }, [isAlarmMode, isStaleSkippedAlarm]);
 
   const silenceAlarm = useCallback(async () => {
     setAlarmRinging(false);
@@ -330,6 +377,7 @@ export default function CameraCheckpointScreen() {
   const handleUntouchedAlarmTimeout = useCallback(async () => {
     if (verifiedLockRef.current) return;
     verifiedLockRef.current = true;
+    setExitHandled(true);
     setTorchEnabled(false);
     setHoverElapsedSeconds(0);
     await disableAlarmExitLock();
@@ -341,6 +389,10 @@ export default function CameraCheckpointScreen() {
       linkedTask?.id ?? null,
       linkedTask?.title ?? 'Scheduled Focus Session',
       plannedMinutes,
+    );
+    await clearPendingAlarmIntent(
+      linkedTask?.id ?? null,
+      rescheduledForIso ? new Date(rescheduledForIso).getTime() : 0,
     );
 
     if (rescheduledForIso) {
@@ -441,6 +493,7 @@ export default function CameraCheckpointScreen() {
       setHoverElapsedSeconds(0);
       setTorchEnabled(false);
       await disableAlarmExitLock();
+      await clearPendingAlarmIntent(linkedTask?.id ?? null, 0);
       await silenceAlarm();
       await clearStaleLastNotificationResponse();
       clearGateWarningToast();
@@ -581,6 +634,7 @@ export default function CameraCheckpointScreen() {
   };
 
   const handleSkipGate = async () => {
+    if (verifiedLockRef.current) return;
     recordUserTouch();
     // Version 10 Feature 1: Strictly block skipping when (deadline - now) <= (sessionDurationMs + 1h)
     if (
@@ -599,20 +653,25 @@ export default function CameraCheckpointScreen() {
     }
 
     verifiedLockRef.current = true;
+    setExitHandled(true);
     setTorchEnabled(false);
     setHoverElapsedSeconds(0);
     hideToast();
     await silenceAlarm();
     await clearStaleLastNotificationResponse();
 
-    // Version 9 Item #6: Atomically persist Skipped + lastSkippedAt + +1h rescheduledStartAt
-    // to storage BEFORE releasing exit lock and closing the gate.
+    // Fix 1: Atomically persist Skipped + lastSkippedAt + rescheduledStartAt AND clear stale
+    // Android launch Intent extras (setIntent(Intent())) BEFORE releasing exit lock & closing gate.
     const { rescheduledForIso, markedMissed } = await skipTaskBeforeStart(
       linkedTask?.id ?? null,
       linkedTask?.title ?? 'Scheduled Focus Session',
       plannedMinutes,
     );
 
+    await clearPendingAlarmIntent(
+      linkedTask?.id ?? null,
+      rescheduledForIso ? new Date(rescheduledForIso).getTime() : 0,
+    );
     await disableAlarmExitLock();
 
     if (markedMissed || !rescheduledForIso) {
@@ -628,6 +687,9 @@ export default function CameraCheckpointScreen() {
       );
     }
     allowExitRef.current = true;
+    if (router.canDismiss()) {
+      router.dismissAll();
+    }
     router.replace('/focus/completed');
   };
 

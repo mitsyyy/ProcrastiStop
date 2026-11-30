@@ -13,7 +13,7 @@ import {
   computeRemainingSeconds,
   sessionPersistence,
 } from '@/services/local/sessionPersistence';
-import { disableAlarmExitLock } from '@/services/native/focusExitLock';
+import { clearPendingAlarmIntent, disableAlarmExitLock } from '@/services/native/focusExitLock';
 import {
   consumePendingSwipeKillEvent,
   notifyAppBackgrounded,
@@ -412,6 +412,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
     }
 
     await disableAlarmExitLock();
+    await clearPendingAlarmIntent(taskId ?? null, 0);
     await dismissDeliveredNotifications();
     await clearStaleLastNotificationResponse();
 
@@ -888,6 +889,10 @@ export const useFocusStore = create<FocusState>((set, get) => ({
         lastAutoStartedDate: getLocalDateKey(new Date(nowMs)),
       });
     }
+    await clearPendingAlarmIntent(
+      activeSession.taskId ?? null,
+      rescheduledForIso ? new Date(rescheduledForIso).getTime() : 0,
+    );
 
     set((state) => ({
       sessions: state.sessions.map((s) => (s.id === resultSession.id ? resultSession : s)),
@@ -952,6 +957,10 @@ export const useFocusStore = create<FocusState>((set, get) => ({
         lastAutoStartedDate: getLocalDateKey(new Date(nowMs)),
       });
     }
+    await clearPendingAlarmIntent(
+      taskId ?? null,
+      rescheduledForIso ? new Date(rescheduledForIso).getTime() : 0,
+    );
 
     set((state) => ({
       sessions: [resultSession, ...state.sessions],
@@ -999,6 +1008,10 @@ export const useFocusStore = create<FocusState>((set, get) => ({
         });
       }
     }
+    await clearPendingAlarmIntent(
+      taskId ?? null,
+      rescheduledForIso ? new Date(rescheduledForIso).getTime() : 0,
+    );
 
     set((state) => ({
       sessions: [resultSession, ...state.sessions],
