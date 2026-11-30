@@ -4,7 +4,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { SimulatedBlockerModal } from '@/components/blocker/SimulatedBlockerModal';
+import { AppBlockingSettingsModal } from '@/components/blocker/AppBlockingSettingsModal';
+import { BlockedAppShieldModal } from '@/components/blocker/BlockedAppShieldModal';
 import { FocusTimer } from '@/components/focus/FocusTimer';
 import { SessionControlBar } from '@/components/focus/SessionControlBar';
 import { AppIcon } from '@/components/ui/AppIcon';
@@ -12,7 +13,7 @@ import { ConfirmationModal } from '@/components/ui/ConfirmationModal';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { ScreenBackground } from '@/components/ui/ScreenBackground';
 import { SecondaryButton } from '@/components/ui/SecondaryButton';
-import { Layout, Radii, Spacing, Typography } from '@/constants/theme';
+import { Layout, Spacing, Typography } from '@/constants/theme';
 import {
   canSkipAndRescheduleTask,
   formatTimeShort,
@@ -42,6 +43,7 @@ export default function ActiveFocusScreen() {
     blockedTs?: string;
   }>();
   const [endModalVisible, setEndModalVisible] = useState(false);
+  const [appBlockingModalVisible, setAppBlockingModalVisible] = useState(false);
   const [nextRetryLabel, setNextRetryLabel] = useState('1 hour from now');
   const autoStartTriggeredRef = useRef(false);
   const lastHandledBlockedRef = useRef<string | null>(null);
@@ -53,15 +55,13 @@ export default function ActiveFocusScreen() {
   const startSession = useFocusStore((s) => s.startSession);
   const pauseSession = useFocusStore((s) => s.pauseSession);
   const resumeSession = useFocusStore((s) => s.resumeSession);
-  const enterCheckpoint = useFocusStore((s) => s.enterCheckpoint);
   const recordInterruption = useFocusStore((s) => s.recordInterruption);
   const skipSessionAndReschedule = useFocusStore((s) => s.skipSessionAndReschedule);
   const hadActiveSessionRef = useRef(Boolean(activeSession));
 
   const blockerSettings = useBlockerStore((s) => s.settings);
-  const demoBlockedAppModal = useBlockerStore((s) => s.demoBlockedAppModal);
+  const activeBlockedAppModal = useBlockerStore((s) => s.activeBlockedAppModal);
   const presentRealBlockedAppShield = useBlockerStore((s) => s.presentRealBlockedAppShield);
-  const triggerSimulatedBlockedApp = useBlockerStore((s) => s.triggerSimulatedBlockedApp);
   const dismissBlockedAppModal = useBlockerStore((s) => s.dismissBlockedAppModal);
   const toggleBlockDuringFocus = useBlockerStore((s) => s.toggleBlockDuringFocus);
 
@@ -216,15 +216,9 @@ export default function ActiveFocusScreen() {
     }
   };
 
-  const handleTriggerCheckpoint = async () => {
+  const handleOpenAppBlocking = () => {
     triggerHaptic();
-    await enterCheckpoint();
-    router.push('/focus/checkpoint');
-  };
-
-  const handleSimulateBlockedLaunch = async () => {
-    await recordInterruption();
-    await triggerSimulatedBlockedApp();
+    setAppBlockingModalVisible(true);
   };
 
   const handleSkipEarly = async () => {
@@ -320,23 +314,17 @@ export default function ActiveFocusScreen() {
               isRunning={isSessionRunning}
               onTogglePause={() => void handleTogglePause()}
               onEndSession={openEndModal}
-              onTriggerCheckpoint={() => void handleTriggerCheckpoint()}
-              checkpointEnabled={preferences.checkpointEnabled}
+              onOpenAppBlocking={handleOpenAppBlocking}
             />
           </View>
-
-          {/* Demo Simulated Blocker Trigger */}
-          <Pressable
-            onPress={() => void handleSimulateBlockedLaunch()}
-            style={styles.simulateBtn}
-          >
-            <AppIcon name="phone" size={15} color="#ffc83d" />
-            <Text style={[Typography.caption, styles.simulateText]}>
-              Simulate Blocked App Launch
-            </Text>
-          </Pressable>
         </View>
       </ScrollView>
+
+      {/* Dedicated App Blocking Settings Modal (Guard Icon -> App Blocking ONLY) */}
+      <AppBlockingSettingsModal
+        visible={appBlockingModalVisible}
+        onClose={() => setAppBlockingModalVisible(false)}
+      />
 
       {/* Early Termination -> Skipped + 1-Hour Auto-Reschedule Modal */}
       <ConfirmationModal
@@ -351,11 +339,11 @@ export default function ActiveFocusScreen() {
         onConfirm={() => void handleSkipEarly()}
       />
 
-      {/* Simulated Blocker Overlay Modal */}
-      <SimulatedBlockerModal
-        visible={Boolean(demoBlockedAppModal?.visible)}
-        appName={demoBlockedAppModal?.appName ?? 'Instagram'}
-        packageName={demoBlockedAppModal?.packageName ?? 'com.instagram.android'}
+      {/* Real Native Blocked App Fallback Shield Modal */}
+      <BlockedAppShieldModal
+        visible={Boolean(activeBlockedAppModal?.visible)}
+        appName={activeBlockedAppModal?.appName ?? 'Blocked App'}
+        packageName={activeBlockedAppModal?.packageName ?? ''}
         remainingSeconds={remainingSeconds}
         taskTitle={activeSession.taskTitleSnapshot}
         allowEmergencyExit={blockerSettings.allowEmergencyExit}
@@ -431,21 +419,5 @@ const styles = StyleSheet.create({
   controlsWrap: {
     marginTop: Spacing.xxxl,
     width: '100%',
-  },
-  simulateBtn: {
-    marginTop: Spacing.xxl,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.sm + 2,
-    borderRadius: Radii.full,
-    backgroundColor: 'rgba(255, 200, 61, 0.14)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 200, 61, 0.35)',
-  },
-  simulateText: {
-    color: '#ffc83d',
-    fontWeight: '700',
   },
 });
