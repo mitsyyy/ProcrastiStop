@@ -4,13 +4,15 @@ interface FocusExitLockNativeModule {
   enableAlarmExitLock: (taskId: string, targetItem: string) => Promise<boolean>;
   disableAlarmExitLock: () => Promise<boolean>;
   suppressExitLockTemporarily: (durationMs: number) => Promise<boolean>;
+  clearPendingAlarmIntent?: (taskId: string, nextScheduledStartMs: number) => Promise<boolean>;
 }
 
 const nativeExitLock = NativeModules.FocusExitLock as FocusExitLockNativeModule | undefined;
 
 /**
- * Activates the Play-Protect-safe foreground re-anchor guard during an automatic session alarm
- * so Home, Recents, and Back cannot exit the Alarm Gate while the alarm is ringing.
+ * Activates Android Lock Task / Screen Pinning, immersive sticky system bars, and foreground
+ * re-anchoring during an automatic session alarm so bottom-swipe, Home, Recents, and Back
+ * cannot exit the Alarm Gate while the alarm is active.
  */
 export async function enableAlarmExitLock(
   taskId: string | null,
@@ -25,13 +27,33 @@ export async function enableAlarmExitLock(
 }
 
 /**
- * Releases the foreground re-anchor lock immediately upon object verification,
- * explicit Skip, untouched-alarm timeout, or session end.
+ * Releases Lock Task / Screen Pinning, restores system bars, and stops foreground re-anchoring
+ * immediately upon object verification, explicit Skip, untouched-alarm timeout, or session end.
  */
 export async function disableAlarmExitLock(): Promise<void> {
   if (Platform.OS !== 'android' || !nativeExitLock?.disableAlarmExitLock) return;
   try {
     await nativeExitLock.disableAlarmExitLock();
+  } catch {
+    // Non-fatal fallback
+  }
+}
+
+/**
+ * Clears any pending alarm trigger from native persistent state AND clears the Android
+ * Activity's stale launch Intent extras (setIntent(Intent())) so reopening ProcrastiStop
+ * from Android Recents never re-triggers an already-skipped or consumed AI Camera Gate.
+ */
+export async function clearPendingAlarmIntent(
+  taskId: string | null,
+  nextScheduledStartMs = 0,
+): Promise<void> {
+  if (Platform.OS !== 'android' || !nativeExitLock?.clearPendingAlarmIntent) return;
+  try {
+    await nativeExitLock.clearPendingAlarmIntent(
+      taskId ?? '',
+      Number.isFinite(nextScheduledStartMs) && nextScheduledStartMs > 0 ? nextScheduledStartMs : 0,
+    );
   } catch {
     // Non-fatal fallback
   }
