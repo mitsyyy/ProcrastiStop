@@ -148,6 +148,28 @@ class FocusAlarmPresentationDelegate(context: Context) : ExpoPresentationDelegat
     notificationBehavior: NotificationBehaviorRecord?
   ): android.app.Notification {
     val built = super.createNotification(notification, notificationBehavior)
+    val data = notification.notificationRequest.content.body
+    val kind = data?.optString("kind", "") ?: ""
+
+    // Feature 2 Guardrail: For 5-min pre-session notifications, verify unskippable buffer at
+    // delivery time (deadline - now <= sessionDurationMs + 1h) and omit Snooze if unskippable.
+    if (kind == "pre_session") {
+      built.flags = built.flags or android.app.Notification.FLAG_AUTO_CANCEL
+      try {
+        val deadlineMs = data?.optString("deadlineMs", "")?.toLongOrNull() ?: 0L
+        val sessionDurationMs = data?.optString("sessionDurationMs", "")?.toLongOrNull() ?: (45L * 60_000L)
+        val flaggedUnskippable = data?.optBoolean("isUnskippable", false) == true
+        val dynamicallyUnskippable =
+          deadlineMs > 0L && (deadlineMs - System.currentTimeMillis()) <= (sessionDurationMs + 3_600_000L)
+        if ((flaggedUnskippable || dynamicallyUnskippable) && built.actions != null) {
+          built.actions = built.actions.filterNot { action ->
+            action.title?.toString()?.equals("Snooze", ignoreCase = true) == true
+          }.toTypedArray()
+        }
+      } catch (_: Throwable) {
+      }
+    }
+
     if (isAutoStartAlarm(notification) && !FocusSessionForegroundService.isSessionRunning) {
       try {
         val launchIntent = buildAlarmGateIntent(notification)
@@ -1229,6 +1251,9 @@ class FocusSessionForegroundService : Service() {
       putExtra(SwipeKillAlarmReceiver.EXTRA_KIND, kind)
       putExtra(SwipeKillAlarmReceiver.EXTRA_TASK_ID, taskId)
       putExtra(SwipeKillAlarmReceiver.EXTRA_TASK_TITLE, taskTitle)
+      putExtra(SwipeKillAlarmReceiver.EXTRA_DEADLINE_MS, deadlineMs)
+      putExtra(SwipeKillAlarmReceiver.EXTRA_PLANNED_SECONDS, plannedSeconds)
+      putExtra(SwipeKillAlarmReceiver.EXTRA_SCHEDULED_START_MS, triggerAtMs + if (kind == SwipeKillAlarmReceiver.KIND_PRE_WARNING) 5L * 60L * 1000L else 0L)
     }
     val flags =
       PendingIntent.FLAG_UPDATE_CURRENT or
@@ -1395,6 +1420,9 @@ class SwipeKillAlarmReceiver : BroadcastReceiver() {
     const val EXTRA_KIND = "kind"
     const val EXTRA_TASK_ID = "taskId"
     const val EXTRA_TASK_TITLE = "taskTitle"
+    const val EXTRA_DEADLINE_MS = "deadlineMs"
+    const val EXTRA_PLANNED_SECONDS = "plannedSeconds"
+    const val EXTRA_SCHEDULED_START_MS = "scheduledStartMs"
     const val KIND_PRE_WARNING = "pre_warning"
     const val KIND_AUTO_START = "auto_start"
   }
@@ -1412,10 +1440,40 @@ class SwipeKillAlarmReceiver : BroadcastReceiver() {
     }
   }
 
+  private fun buildPreSessionActionPendingIntent(
+    context: Context,
+    action: String,
+    taskId: String,
+    scheduledStartMs: Long,
+    requestCode: Int
+  ): PendingIntent {
+    val actionUri = Uri.Builder()
+      .scheme("${scheme}")
+      .authority("focus")
+      .appendPath("pre-session-action")
+      .appendQueryParameter("action", action)
+      .apply {
+        if (taskId.isNotEmpty()) appendQueryParameter("taskId", taskId)
+        if (scheduledStartMs > 0L) appendQueryParameter("scheduledStartMs", scheduledStartMs.toString())
+      }
+      .build()
+    val intent = Intent(Intent.ACTION_VIEW, actionUri).apply {
+      setPackage(context.packageName)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    }
+    val flags =
+      PendingIntent.FLAG_UPDATE_CURRENT or
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+    return PendingIntent.getActivity(context, requestCode, intent, flags)
+  }
+
   override fun onReceive(context: Context, intent: Intent) {
     val kind = intent.getStringExtra(EXTRA_KIND) ?: return
     val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: ""
     val taskTitle = intent.getStringExtra(EXTRA_TASK_TITLE) ?: "Focus Session"
+    val deadlineMs = intent.getLongExtra(EXTRA_DEADLINE_MS, 0L)
+    val plannedSeconds = intent.getIntExtra(EXTRA_PLANNED_SECONDS, 2700).coerceAtLeast(60)
+    val scheduledStartMs = intent.getLongExtra(EXTRA_SCHEDULED_START_MS, System.currentTimeMillis() + 5L * 60_000L)
 
     if (kind == KIND_PRE_WARNING) {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -1429,7 +1487,11 @@ class SwipeKillAlarmReceiver : BroadcastReceiver() {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
       }
       val pi = PendingIntent.getActivity(context, 9201, openIntent, pendingFlags)
-      val notif = NotificationCompat.Builder(context, "procrastistop-reminders")
+      val sessionDurationMs = plannedSeconds.toLong() * 1000L
+      val isUnskippable =
+        deadlineMs > 0L && (deadlineMs - System.currentTimeMillis()) <= (sessionDurationMs + 3_600_000L)
+
+      val builder = NotificationCompat.Builder(context, "procrastistop-reminders")
         .setSmallIcon(context.applicationInfo.icon)
         .setContentTitle("Rescheduled focus in 5 min")
         .setContentText("\\"\$taskTitle\\" restarts in 5 minutes. Prepare your workspace item.")
@@ -1437,8 +1499,27 @@ class SwipeKillAlarmReceiver : BroadcastReceiver() {
         .setCategory(NotificationCompat.CATEGORY_REMINDER)
         .setAutoCancel(true)
         .setContentIntent(pi)
-        .build()
-      nm.notify(9201, notif)
+        .addAction(
+          0,
+          "Ready",
+          buildPreSessionActionPendingIntent(context, "ready", taskId, scheduledStartMs, 9211)
+        )
+
+      if (!isUnskippable) {
+        builder.addAction(
+          0,
+          "Snooze",
+          buildPreSessionActionPendingIntent(context, "snooze", taskId, scheduledStartMs, 9212)
+        )
+      }
+
+      builder.addAction(
+        0,
+        "On-the-Go",
+        buildPreSessionActionPendingIntent(context, "on_the_go", taskId, scheduledStartMs, 9213)
+      )
+
+      nm.notify(9201, builder.build())
       return
     }
 
