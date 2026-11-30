@@ -296,7 +296,7 @@ export default function AdminPortalScreen() {
               </Pressable>
             </View>
             <Text style={[Typography.small, { color: 'rgba(255,255,255,0.72)' }]}>
-              Signed in as administrator (admin) Â· Full telemetry, task oversight, audit logs &
+              Signed in as administrator (admin) · Full telemetry, task oversight, audit logs &
               policy controls.
             </Text>
           </LinearGradient>
@@ -387,7 +387,7 @@ export default function AdminPortalScreen() {
                     {metrics.skipRate + metrics.missRate}%
                   </Text>
                   <Text style={[Typography.small, { color: palette.textMuted }]}>
-                    {metrics.skipped} skipped Â· {metrics.missed} missed
+                    {metrics.skipped} skipped · {metrics.missed} missed
                   </Text>
                 </Card>
               </View>
@@ -470,19 +470,19 @@ export default function AdminPortalScreen() {
                     >
                       {stuckSessionsCount > 0
                         ? `${stuckSessionsCount} live/stuck session`
-                        : 'Healthy Â· Idle'}
+                        : 'Healthy · Idle'}
                     </Text>
                   </View>
                 </View>
 
                 <View style={styles.healthRow}>
                   <Text style={[Typography.caption, { color: palette.textSecondary }]}>
-                    Open tasks: {metrics.pendingTasks} Â· Done: {metrics.completedTasks} Â· Skipped:{' '}
-                    {metrics.skippedTasks} Â· Missed: {metrics.missedTasks}
+                    Open tasks: {metrics.pendingTasks} · Done: {metrics.completedTasks} · Skipped:{' '}
+                    {metrics.skippedTasks} · Missed: {metrics.missedTasks}
                   </Text>
                   <Text style={[Typography.small, { color: palette.textMuted }]}>
                     App Blocker: {blockerSettings.enabled ? 'Enabled' : 'Disabled'} (
-                    {blockedAppsCount} apps) Â· AI Vision Threshold: {fineThresholdPct}%
+                    {blockedAppsCount} apps) · AI Vision Threshold: {fineThresholdPct}%
                   </Text>
                 </View>
               </Card>
@@ -554,7 +554,7 @@ export default function AdminPortalScreen() {
                           {u.email}
                         </Text>
                         <Text style={[Typography.small, { color: palette.textMuted }]}>
-                          Last sign-in: {formatShortDate(u.signedInAt)} Â· {tasks.length} tasks Â·{' '}
+                          Last sign-in: {formatShortDate(u.signedInAt)} · {tasks.length} tasks ·{' '}
                           {metrics.totalFocusHours}h focused
                         </Text>
                       </View>
@@ -611,14 +611,14 @@ export default function AdminPortalScreen() {
                             {task.title}
                           </Text>
                           <Text style={[Typography.small, { color: palette.textMuted }]}>
-                            {task.category} Â· {task.priority.toUpperCase()} Â·{' '}
-                            {task.estimatedMinutes ?? preferences.focusDefaultMinutes}m block Â·
+                            {task.category} · {task.priority.toUpperCase()} ·{' '}
+                            {task.estimatedMinutes ?? preferences.focusDefaultMinutes}m block ·
                             Daily {task.dailySessionStartTime ?? preferences.defaultDailySessionStartTime}
                           </Text>
                           <Text style={[Typography.small, { color: palette.textMuted }]}>
                             Due: {formatDeadlineLabel(task.deadline)}
                             {task.rescheduledStartAt
-                              ? ` Â· Resched: ${formatTimeShort(new Date(task.rescheduledStartAt))}`
+                              ? ` · Resched: ${formatTimeShort(new Date(task.rescheduledStartAt))}`
                               : ''}
                           </Text>
                         </View>
@@ -726,8 +726,8 @@ export default function AdminPortalScreen() {
                             {s.taskTitleSnapshot}
                           </Text>
                           <Text style={[Typography.small, { color: palette.textMuted }]}>
-                            {Math.round(s.actualFocusSeconds / 60)}m / {s.plannedDurationMinutes}m Â·{' '}
-                            {s.pauseCount} pauses Â· {s.interruptionCount} blocks Â·{' '}
+                            {Math.round(s.actualFocusSeconds / 60)}m / {s.plannedDurationMinutes}m ·{' '}
+                            {s.pauseCount} pauses · {s.interruptionCount} blocks ·{' '}
                             {s.completedCheckpointCount}/{s.checkpointCount} AI scans
                           </Text>
                           <Text style={[Typography.small, { color: palette.textMuted }]}>
@@ -802,6 +802,358 @@ export default function AdminPortalScreen() {
             </View>
           ) : null}
 
+          {/* 4. SYSTEM & POLICY CONTROLS */}
+          {activeTab === 'policies' ? (
+            <View style={styles.sectionStack}>
+              {/* Default Reminder Rules */}
+              <Card style={styles.detailCard}>
+                <Text style={[Typography.h3, { color: palette.text }]}>
+                  Default Reminder Rules
+                </Text>
+
+                <SelectField
+                  label="Default focus duration"
+                  value={String(preferences.focusDefaultMinutes)}
+                  options={FOCUS_DURATION_PRESETS.map((m) => ({
+                    label: `${m} minutes`,
+                    value: String(m),
+                  }))}
+                  onChange={(v) =>
+                    void handlePolicyUpdate(
+                      { focusDefaultMinutes: Number(v) },
+                      'POLICY_FOCUS_DURATION',
+                      `Set default focus duration to ${v} minutes.`,
+                    )
+                  }
+                  icon="clock"
+                />
+
+                <SelectField
+                  label="Pre-session warning lead time"
+                  value={String(preferences.remindBeforeSessionMinutes)}
+                  options={REMINDER_LEAD_OPTIONS.map((m) => ({
+                    label: `${m} minutes before session`,
+                    value: String(m),
+                  }))}
+                  onChange={(v) =>
+                    void handlePolicyUpdate(
+                      { remindBeforeSessionMinutes: Number(v) },
+                      'POLICY_REMINDER_LEAD',
+                      `Set default pre-session warning lead time to ${v} min.`,
+                    )
+                  }
+                  icon="bell"
+                />
+
+                <TimeOfDayPicker
+                  label="Default daily focus session start"
+                  value={preferences.defaultDailySessionStartTime ?? '19:00'}
+                  onChange={(hhmm) =>
+                    void handlePolicyUpdate(
+                      { defaultDailySessionStartTime: hhmm },
+                      'POLICY_DEFAULT_START_TIME',
+                      `Set default daily focus start time to ${hhmm}.`,
+                    )
+                  }
+                />
+
+                <View style={styles.policyGroup}>
+                  <Text style={[Typography.caption, { color: palette.textSecondary }]}>
+                    Default daily reminders (min 3)
+                  </Text>
+                  <View
+                    style={[
+                      styles.segmented,
+                      { backgroundColor: palette.surfaceMuted, borderColor: palette.border },
+                    ]}
+                  >
+                    {DAILY_NUDGE_OPTIONS.map((count) => {
+                      const active = (preferences.defaultDailyReminderCount ?? 3) === count;
+                      return (
+                        <Pressable
+                          key={count}
+                          onPress={() =>
+                            void handlePolicyUpdate(
+                              { defaultDailyReminderCount: count },
+                              'POLICY_DAILY_REMINDERS',
+                              `Set default daily reminder count to ${count}/day.`,
+                            )
+                          }
+                          style={[
+                            styles.segBtn,
+                            active && { backgroundColor: palette.surfaceGlassStrong },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              Typography.small,
+                              {
+                                color: active ? palette.accentMint : palette.textMuted,
+                                fontWeight: active ? '700' : '600',
+                              },
+                            ]}
+                          >
+                            {count}×
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                <Divider />
+
+                <View style={styles.switchRow}>
+                  <View style={styles.flexOne}>
+                    <Text style={[Typography.bodySemiBold, { color: palette.text }]}>
+                      Notifications enabled by default
+                    </Text>
+                    <Text style={[Typography.small, { color: palette.textMuted }]}>
+                      Controls pre-session alerts and auto-start alarms
+                    </Text>
+                  </View>
+                  <ToggleSwitch
+                    value={preferences.notificationsEnabled}
+                    onValueChange={(v) =>
+                      void handlePolicyUpdate(
+                        { notificationsEnabled: v },
+                        'POLICY_NOTIFICATIONS',
+                        `${v ? 'Enabled' : 'Disabled'} default system notifications.`,
+                      )
+                    }
+                  />
+                </View>
+              </Card>
+
+              {/* App-Blocker Defaults */}
+              <Card style={styles.detailCard}>
+                <Text style={[Typography.h3, { color: palette.text }]}>App-Blocker Defaults</Text>
+
+                <View style={styles.switchRow}>
+                  <View style={styles.flexOne}>
+                    <Text style={[Typography.bodySemiBold, { color: palette.text }]}>
+                      Enable distraction guard
+                    </Text>
+                    <Text style={[Typography.small, { color: palette.textMuted }]}>
+                      {blockedAppsCount} app{blockedAppsCount === 1 ? '' : 's'} currently in default
+                      block list
+                    </Text>
+                  </View>
+                  <ToggleSwitch
+                    value={blockerSettings.enabled}
+                    onValueChange={(v) => {
+                      void toggleBlockerEnabled(v);
+                      void appendAdminAuditLog(
+                        'POLICY_BLOCKER_ENABLED',
+                        `${v ? 'Enabled' : 'Disabled'} default app blocker guard.`,
+                      );
+                    }}
+                  />
+                </View>
+
+                <Divider />
+
+                <View style={styles.switchRow}>
+                  <View style={styles.flexOne}>
+                    <Text style={[Typography.bodySemiBold, { color: palette.text }]}>
+                      Restrict automatically during focus
+                    </Text>
+                  </View>
+                  <ToggleSwitch
+                    value={blockerSettings.blockDuringFocus}
+                    disabled={!blockerSettings.enabled}
+                    onValueChange={(v) => {
+                      void toggleBlockDuringFocus(v);
+                      void appendAdminAuditLog(
+                        'POLICY_BLOCKER_AUTO',
+                        `${v ? 'Enabled' : 'Disabled'} auto-block during focus.`,
+                      );
+                    }}
+                  />
+                </View>
+
+                <Divider />
+
+                <View style={styles.switchRow}>
+                  <View style={styles.flexOne}>
+                    <Text style={[Typography.bodySemiBold, { color: palette.text }]}>
+                      Allow emergency exit override
+                    </Text>
+                  </View>
+                  <ToggleSwitch
+                    value={blockerSettings.allowEmergencyExit}
+                    disabled={!blockerSettings.enabled}
+                    onValueChange={(v) => {
+                      void toggleEmergencyExit(v);
+                      void appendAdminAuditLog(
+                        'POLICY_EMERGENCY_EXIT',
+                        `${v ? 'Enabled' : 'Disabled'} Focus Shield emergency exit.`,
+                      );
+                    }}
+                  />
+                </View>
+
+                <SecondaryButton
+                  title={`Configure Default Blocked Apps (${blockedAppsCount})`}
+                  icon="shield"
+                  fullWidth
+                  onPress={() => {
+                    void loadInstalledApps();
+                    setAppPickerOpen(true);
+                  }}
+                />
+              </Card>
+
+              {/* AI Checkpoint Thresholds */}
+              <Card style={styles.detailCard}>
+                <Text style={[Typography.h3, { color: palette.text }]}>
+                  AI Checkpoint Thresholds
+                </Text>
+
+                <View style={styles.switchRow}>
+                  <View style={styles.flexOne}>
+                    <Text style={[Typography.bodySemiBold, { color: palette.text }]}>
+                      Require AI Camera Checkpoint by default
+                    </Text>
+                  </View>
+                  <ToggleSwitch
+                    value={preferences.checkpointEnabled}
+                    onValueChange={(v) =>
+                      void handlePolicyUpdate(
+                        { checkpointEnabled: v },
+                        'POLICY_CHECKPOINT_DEFAULT',
+                        `${v ? 'Enabled' : 'Disabled'} AI Camera Checkpoint default.`,
+                      )
+                    }
+                  />
+                </View>
+
+                <Divider />
+
+                <View style={styles.stepperRow}>
+                  <View style={styles.flexOne}>
+                    <Text style={[Typography.bodySemiBold, { color: palette.text }]}>
+                      ML Kit Confidence Threshold
+                    </Text>
+                    <Text style={[Typography.small, { color: palette.textMuted }]}>
+                      Minimum fine-label match confidence (30%–75%)
+                    </Text>
+                  </View>
+                  <View style={styles.stepperControls}>
+                    <Pressable
+                      onPress={() => {
+                        const next = Math.max(
+                          0.3,
+                          Math.round(((preferences.aiCheckpointConfidenceThreshold ?? 0.45) - 0.05) * 100) /
+                            100,
+                        );
+                        void handlePolicyUpdate(
+                          { aiCheckpointConfidenceThreshold: next },
+                          'POLICY_AI_MLKIT_THRESHOLD',
+                          `Updated ML Kit confidence threshold to ${Math.round(next * 100)}%.`,
+                        );
+                      }}
+                      style={[styles.stepBtn, { backgroundColor: palette.surfaceMuted }]}
+                    >
+                      <Text style={[Typography.h3, { color: palette.text }]}>−</Text>
+                    </Pressable>
+                    <Text style={[Typography.bodySemiBold, { color: palette.accentMint, minWidth: 44, textAlign: 'center' }]}>
+                      {fineThresholdPct}%
+                    </Text>
+                    <Pressable
+                      onPress={() => {
+                        const next = Math.min(
+                          0.75,
+                          Math.round(((preferences.aiCheckpointConfidenceThreshold ?? 0.45) + 0.05) * 100) /
+                            100,
+                        );
+                        void handlePolicyUpdate(
+                          { aiCheckpointConfidenceThreshold: next },
+                          'POLICY_AI_MLKIT_THRESHOLD',
+                          `Updated ML Kit confidence threshold to ${Math.round(next * 100)}%.`,
+                        );
+                      }}
+                      style={[styles.stepBtn, { backgroundColor: palette.surfaceMuted }]}
+                    >
+                      <Text style={[Typography.h3, { color: palette.text }]}>+</Text>
+                    </Pressable>
+                  </View>
+                </View>
+
+                <Divider />
+
+                <View style={styles.stepperRow}>
+                  <View style={styles.flexOne}>
+                    <Text style={[Typography.bodySemiBold, { color: palette.text }]}>
+                      MediaPipe 3D Object Threshold
+                    </Text>
+                    <Text style={[Typography.small, { color: palette.textMuted }]}>
+                      Minimum 3D object detector score (18%–60%)
+                    </Text>
+                  </View>
+                  <View style={styles.stepperControls}>
+                    <Pressable
+                      onPress={() => {
+                        const next = Math.max(
+                          0.18,
+                          Math.round(((preferences.aiMediaPipeThreshold ?? 0.28) - 0.02) * 100) /
+                            100,
+                        );
+                        void handlePolicyUpdate(
+                          { aiMediaPipeThreshold: next },
+                          'POLICY_AI_MEDIAPIPE_THRESHOLD',
+                          `Updated MediaPipe 3D score threshold to ${Math.round(next * 100)}%.`,
+                        );
+                      }}
+                      style={[styles.stepBtn, { backgroundColor: palette.surfaceMuted }]}
+                    >
+                      <Text style={[Typography.h3, { color: palette.text }]}>−</Text>
+                    </Pressable>
+                    <Text style={[Typography.bodySemiBold, { color: palette.accentMint, minWidth: 44, textAlign: 'center' }]}>
+                      {mediaPipeThresholdPct}%
+                    </Text>
+                    <Pressable
+                      onPress={() => {
+                        const next = Math.min(
+                          0.6,
+                          Math.round(((preferences.aiMediaPipeThreshold ?? 0.28) + 0.02) * 100) /
+                            100,
+                        );
+                        void handlePolicyUpdate(
+                          { aiMediaPipeThreshold: next },
+                          'POLICY_AI_MEDIAPIPE_THRESHOLD',
+                          `Updated MediaPipe 3D score threshold to ${Math.round(next * 100)}%.`,
+                        );
+                      }}
+                      style={[styles.stepBtn, { backgroundColor: palette.surfaceMuted }]}
+                    >
+                      <Text style={[Typography.h3, { color: palette.text }]}>+</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              </Card>
+
+              {/* Force-Reset Stuck Sessions */}
+              <Card style={styles.detailCard}>
+                <Text style={[Typography.h3, { color: palette.text }]}>
+                  Emergency Recovery · Stuck Sessions
+                </Text>
+                <Text style={[Typography.small, { color: palette.textMuted }]}>
+                  {activeSession
+                    ? `Active session detected: "${activeSession.taskTitleSnapshot}" (${activeSession.status}).`
+                    : 'No active in-memory session detected. You can still clear orphaned persisted sessions and native exit/blocker locks.'}
+                </Text>
+                <SecondaryButton
+                  title="Force-Reset Stuck Sessions & Locks"
+                  icon="refresh"
+                  variant="dangerOutline"
+                  fullWidth
+                  onPress={() => setForceResetConfirmOpen(true)}
+                />
+              </Card>
+            </View>
+          ) : null}
+
           {/* 5. SECURE ADMIN LOGOUT FOOTER */}
           <View style={styles.footerActions}>
             <SecondaryButton
@@ -848,12 +1200,12 @@ export default function AdminPortalScreen() {
                 </Text>
                 <Divider />
                 <Text style={[Typography.caption, { color: palette.textSecondary }]}>
-                  Status: {inspectedTask.status} Â· Priority: {inspectedTask.priority} Â· Category:{' '}
+                  Status: {inspectedTask.status} · Priority: {inspectedTask.priority} · Category:{' '}
                   {inspectedTask.category}
                 </Text>
                 <Text style={[Typography.caption, { color: palette.textSecondary }]}>
                   Schedule: Daily {inspectedTask.dailySessionStartTime ?? '19:00'} (
-                  {inspectedTask.estimatedMinutes ?? preferences.focusDefaultMinutes} min) Â·
+                  {inspectedTask.estimatedMinutes ?? preferences.focusDefaultMinutes} min) ·
                   Required AI Item: {inspectedTask.requiredCheckpointItem ?? 'book'}
                 </Text>
                 <Text style={[Typography.caption, { color: palette.textSecondary }]}>
