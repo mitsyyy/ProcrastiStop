@@ -28,6 +28,7 @@ export default function LoginScreen() {
   const insets = useSafeAreaInsets();
 
   const signInWithEmail = useSettingsStore((s) => s.signInWithEmail);
+  const signInAdmin = useSettingsStore((s) => s.signInAdmin);
   const signInDemo = useSettingsStore((s) => s.signInDemo);
   const completePermissionOnboarding = useSettingsStore((s) => s.completePermissionOnboarding);
   const showToast = useSettingsStore((s) => s.showToast);
@@ -36,9 +37,12 @@ export default function LoginScreen() {
   const [password, setPassword] = useState('');
   const [hidePassword, setHidePassword] = useState(true);
   const [submitted, setSubmitted] = useState(false);
+  const [authError, setAuthError] = useState<string | undefined>(undefined);
   const [submitting, setSubmitting] = useState(false);
 
-  const emailCheck = validateEmail(email);
+  const trimmedIdentifier = email.trim();
+  const isAdminAttempt = trimmedIdentifier === 'admin';
+  const emailCheck = isAdminAttempt ? { valid: true } : validateEmail(email);
   const passwordCheck = validatePassword(password);
 
   const routeAfterAuth = async () => {
@@ -60,6 +64,24 @@ export default function LoginScreen() {
 
   const handleSignIn = async () => {
     setSubmitted(true);
+    setAuthError(undefined);
+
+    if (trimmedIdentifier === 'admin') {
+      if (password === 'user123') {
+        setSubmitting(true);
+        try {
+          await signInAdmin();
+          showToast('Signed in to Admin Portal.', 'success');
+          router.replace('/admin' as never);
+        } finally {
+          setSubmitting(false);
+        }
+        return;
+      }
+      setAuthError('Invalid credentials.');
+      return;
+    }
+
     if (!emailCheck.valid || !passwordCheck.valid) return;
     setSubmitting(true);
     try {
@@ -126,11 +148,14 @@ export default function LoginScreen() {
 
             <View style={styles.form}>
               <TextField
-                label="Email address"
+                label="Email or username"
                 placeholder="you@example.com"
                 icon="mail"
                 value={email}
-                onChangeText={setEmail}
+                onChangeText={(val) => {
+                  setEmail(val);
+                  if (authError) setAuthError(undefined);
+                }}
                 keyboardType="email-address"
                 autoCapitalize="none"
                 error={submitted && !emailCheck.valid ? emailCheck.error : undefined}
@@ -142,9 +167,14 @@ export default function LoginScreen() {
                   placeholder="At least 6 characters"
                   icon="lock"
                   value={password}
-                  onChangeText={setPassword}
+                  onChangeText={(val) => {
+                    setPassword(val);
+                    if (authError) setAuthError(undefined);
+                  }}
                   secureTextEntry={hidePassword}
-                  error={submitted && !passwordCheck.valid ? passwordCheck.error : undefined}
+                  error={
+                    authError ?? (submitted && !passwordCheck.valid ? passwordCheck.error : undefined)
+                  }
                 />
                 <Pressable
                   onPress={() => setHidePassword((v) => !v)}

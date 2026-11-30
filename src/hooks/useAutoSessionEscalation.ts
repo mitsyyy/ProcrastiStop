@@ -37,7 +37,7 @@ export function useAutoSessionEscalation(ready: boolean): void {
     pathname === '/(tabs)/profile';
 
   useEffect(() => {
-    if (!ready || !user || !onboardingCompleted) return;
+    if (!ready || !user || user.role === 'admin' || !onboardingCompleted) return;
 
     const evaluate = async () => {
       if (runningRef.current) return;
