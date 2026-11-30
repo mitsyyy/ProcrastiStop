@@ -367,6 +367,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
           plannedSeconds: hydratedSession.plannedDurationMinutes * 60,
           deadlineMs: getLinkedTaskDeadlineMs(hydratedSession.taskId),
           blockedPackages: getActiveBlockedAppPackages(hydratedSession.taskId),
+          allowEmergencyExit: useBlockerStore.getState().settings.allowEmergencyExit,
         });
         await notifyAppForegrounded();
 
@@ -453,6 +454,19 @@ export const useFocusStore = create<FocusState>((set, get) => ({
     });
 
     const blockedPackages = getActiveBlockedAppPackages(active.taskId);
+    const allowEmergencyExit = useBlockerStore.getState().settings.allowEmergencyExit;
+
+    if (blockedPackages.length > 0) {
+      const perms = await useBlockerStore.getState().refreshPermissions();
+      if (perms.usageAccess === 'not_granted' || perms.overlay === 'not_granted') {
+        useSettingsStore
+          .getState()
+          .showToast(
+            'Enable Usage Access & Display Over Apps in Focus tab so blocked apps are shielded.',
+            'warning',
+          );
+      }
+    }
 
     await startLiveCountdownService({
       sessionId: active.id,
@@ -462,6 +476,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       plannedSeconds: totalSeconds,
       deadlineMs: getLinkedTaskDeadlineMs(active.taskId),
       blockedPackages,
+      allowEmergencyExit,
     });
 
     set((state) => ({
@@ -635,6 +650,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       plannedSeconds: updated.plannedDurationMinutes * 60,
       deadlineMs: getLinkedTaskDeadlineMs(updated.taskId),
       blockedPackages: getActiveBlockedAppPackages(updated.taskId),
+      allowEmergencyExit: useBlockerStore.getState().settings.allowEmergencyExit,
     });
 
     set((state) => ({

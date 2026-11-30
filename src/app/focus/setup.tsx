@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { StayFreeAppPickerModal } from '@/components/blocker/AppPickerModal';
 import { AppHeader } from '@/components/ui/AppHeader';
 import { AppIcon } from '@/components/ui/AppIcon';
 import { Card } from '@/components/ui/Card';
@@ -15,6 +16,7 @@ import { FOCUS_DURATION_PRESETS } from '@/constants/categories';
 import { Layout, Radii, Spacing, Typography } from '@/constants/theme';
 import { CHECKPOINT_ITEM_OPTIONS } from '@/features/checkpoints/checkpointAnalyzer';
 import { useAppTheme } from '@/hooks/useAppTheme';
+import { blockerBridge } from '@/services/native/blockerBridge';
 import { useBlockerStore } from '@/store/blockerStore';
 import { useFocusStore } from '@/store/focusStore';
 import { useSettingsStore } from '@/store/settingsStore';
@@ -33,8 +35,13 @@ export default function FocusSetupScreen() {
   const updatePreferences = useSettingsStore((s) => s.updatePreferences);
 
   const blockerSettings = useBlockerStore((s) => s.settings);
+  const installedApps = useBlockerStore((s) => s.installedApps);
+  const loadingApps = useBlockerStore((s) => s.loadingApps);
   const permissions = useBlockerStore((s) => s.permissions);
+  const loadInstalledApps = useBlockerStore((s) => s.loadInstalledApps);
+  const saveSelectedPackages = useBlockerStore((s) => s.saveSelectedPackages);
   const toggleBlockDuringFocus = useBlockerStore((s) => s.toggleBlockDuringFocus);
+  const [appPickerOpen, setAppPickerOpen] = useState(false);
 
   const startSession = useFocusStore((s) => s.startSession);
 
@@ -255,9 +262,15 @@ export default function FocusSetupScreen() {
                     {selectedApps.length} Android app{selectedApps.length === 1 ? '' : 's'} selected
                   </Text>
                 </View>
-                <Pressable onPress={() => router.push('/(tabs)/focus')} hitSlop={8}>
+                <Pressable
+                  onPress={() => {
+                    void loadInstalledApps();
+                    setAppPickerOpen(true);
+                  }}
+                  hitSlop={8}
+                >
                   <Text style={[Typography.caption, { color: palette.accentMint, fontWeight: '700' }]}>
-                    Edit apps
+                    Select apps
                   </Text>
                 </Pressable>
               </View>
@@ -270,7 +283,7 @@ export default function FocusSetupScreen() {
               >
                 <View style={styles.blockerInfoLeft}>
                   <View style={styles.appTagsRow}>
-                    {selectedApps.slice(0, 3).map((app) => (
+                    {selectedApps.slice(0, 4).map((app) => (
                       <View
                         key={app.packageName}
                         style={[styles.appPill, { backgroundColor: palette.surfaceGlassStrong }]}
@@ -280,17 +293,27 @@ export default function FocusSetupScreen() {
                         </Text>
                       </View>
                     ))}
+                    {selectedApps.length > 4 ? (
+                      <View style={[styles.appPill, { backgroundColor: palette.sageTint }]}>
+                        <Text style={[Typography.small, { color: palette.accentMint, fontWeight: '700' }]}>
+                          +{selectedApps.length - 4} more
+                        </Text>
+                      </View>
+                    ) : null}
                     {selectedApps.length === 0 ? (
                       <Text style={[Typography.small, { color: palette.textMuted }]}>
-                        No apps restricted yet
+                        No apps restricted yet · Tap Select apps
                       </Text>
                     ) : null}
                   </View>
                   <Text style={[Typography.small, { color: palette.textMuted, marginTop: 4 }]}>
-                    Frontend simulation ·{' '}
-                    {allMockPermissionsGranted
-                      ? 'Simulated permissions granted'
-                      : 'Simulated permissions pending'}
+                    {blockerBridge.isNativeModuleAvailable()
+                      ? allMockPermissionsGranted
+                        ? 'StayFree Focus Shield ready · Usage Access & Overlay granted'
+                        : 'Enable Usage Access & Overlay in the Focus tab to enforce shield'
+                      : allMockPermissionsGranted
+                        ? 'Simulation preview · Permissions granted'
+                        : 'Simulation preview · Permissions pending'}
                   </Text>
                 </View>
                 <ToggleSwitch
@@ -502,6 +525,16 @@ export default function FocusSetupScreen() {
           </Pressable>
         </Pressable>
       </Modal>
+
+      <StayFreeAppPickerModal
+        visible={appPickerOpen}
+        installedApps={installedApps}
+        loadingApps={loadingApps}
+        initialSelectedPackages={selectedApps.map((a) => a.packageName)}
+        onClose={() => setAppPickerOpen(false)}
+        onSaveSelection={(pkgs) => void saveSelectedPackages(pkgs)}
+        onRefreshApps={() => void loadInstalledApps(true)}
+      />
     </ScreenBackground>
   );
 }
