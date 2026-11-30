@@ -2810,6 +2810,11 @@ class FocusAppBlockerModule(
   private val reactContext: ReactApplicationContext
 ) : ReactContextBaseJavaModule(reactContext) {
 
+  companion object {
+    private val appScanExecutor = Executors.newSingleThreadExecutor()
+    private val iconBase64Cache = ConcurrentHashMap<String, String>()
+  }
+
   init {
     FocusAppBlockerEngine.reactContextRef = reactContext
   }
@@ -2819,6 +2824,11 @@ class FocusAppBlockerModule(
   @ReactMethod
   fun hasUsageStatsPermission(promise: Promise) {
     promise.resolve(FocusAppBlockerEngine.hasUsageStatsPermission(reactContext))
+  }
+
+  @ReactMethod
+  fun isUsageAccessRestricted(promise: Promise) {
+    promise.resolve(FocusAppBlockerEngine.isUsageAccessRestrictedByOS(reactContext))
   }
 
   @ReactMethod
@@ -2836,14 +2846,30 @@ class FocusAppBlockerModule(
       }
       try {
         reactContext.startActivity(intent)
-      } catch (_: Exception) {
+      } catch (_: Throwable) {
         val fallback = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
           addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         reactContext.startActivity(fallback)
       }
       promise.resolve(true)
-    } catch (e: Exception) {
+    } catch (_: Throwable) {
+      promise.resolve(false)
+    }
+  }
+
+  @ReactMethod
+  fun openAppInfoSettings(promise: Promise) {
+    try {
+      val intent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.parse("package:\${reactContext.packageName}")
+      ).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      reactContext.startActivity(intent)
+      promise.resolve(true)
+    } catch (_: Throwable) {
       promise.resolve(false)
     }
   }
@@ -2864,13 +2890,171 @@ class FocusAppBlockerModule(
       intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       reactContext.startActivity(intent)
       promise.resolve(true)
-    } catch (e: Exception) {
+    } catch (_: Throwable) {
       promise.resolve(false)
     }
   }
 
+  private fun classifyAppCategory(pkg: String, appInfo: ApplicationInfo?): String {
+    val lower = pkg.lowercase(Locale.US)
+    if (
+      lower.contains("chrome") ||
+      lower.contains("brave") ||
+      lower.contains("firefox") ||
+      lower.contains("opera") ||
+      lower.contains("browser") ||
+      lower.contains("sbrowser") ||
+      lower.contains("duckduckgo") ||
+      lower.contains("emmx")
+    ) {
+      return "browsers"
+    }
+    if (
+      lower.contains("shopee") ||
+      lower.contains("lazada") ||
+      lower.contains("pinduoduo") ||
+      lower.contains("xunmeng") ||
+      lower.contains("temu") ||
+      lower.contains("amazon") ||
+      lower.contains("aliexpress") ||
+      lower.contains("shein") ||
+      lower.contains("zalora") ||
+      lower.contains("ebay")
+    ) {
+      return "shopping"
+    }
+    if (
+      lower.contains("orca") ||
+      lower.contains("whatsapp") ||
+      lower.contains("telegram") ||
+      lower.contains("discord") ||
+      lower.contains("viber") ||
+      lower.contains("wechat") ||
+      lower.contains("tencent.mm") ||
+      lower.contains("signal") ||
+      lower.contains("line.android")
+    ) {
+      return "messaging"
+    }
+    if (
+      lower.contains("instagram") ||
+      lower.contains("facebook") ||
+      lower.contains("twitter") ||
+      lower.contains("reddit") ||
+      lower.contains("threads") ||
+      lower.contains("snapchat") ||
+      lower.contains("pinterest") ||
+      lower.contains("tumblr") ||
+      lower.contains("linkedin")
+    ) {
+      return "social"
+    }
+    if (
+      lower.contains("youtube") ||
+      lower.contains("musically") ||
+      lower.contains("ugc.trill") ||
+      lower.contains("netflix") ||
+      lower.contains("twitch") ||
+      lower.contains("spotify") ||
+      lower.contains("bilibili") ||
+      lower.contains("iqiyi") ||
+      lower.contains("disney")
+    ) {
+      return "video"
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && appInfo != null) {
+      when (appInfo.category) {
+        ApplicationInfo.CATEGORY_GAME -> return "games"
+        ApplicationInfo.CATEGORY_SOCIAL -> return "social"
+        ApplicationInfo.CATEGORY_VIDEO, ApplicationInfo.CATEGORY_AUDIO -> return "video"
+        ApplicationInfo.CATEGORY_PRODUCTIVITY -> return "productivity"
+      }
+    }
+    return "other"
+  }
+
+  private fun encodeDrawableIconUri(pm: PackageManager, pkg: String): String? {
+    iconBase64Cache[pkg]?.let { return it }
+    return try {
+      val drawable = pm.getApplicationIcon(pkg)
+      val size = 48
+      val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+      val canvas = Canvas(bmp)
+      drawable.setBounds(0, 0, size, size)
+      drawable.draw(canvas)
+      val out = ByteArrayOutputStream()
+      bmp.compress(Bitmap.CompressFormat.PNG, 85, out)
+      bmp.recycle()
+      val uri = "data:image/png;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+      iconBase64Cache[pkg] = uri
+      uri
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
   @ReactMethod
-  fun setBlockedApps(packages: ReadableArray, active: Boolean, promise: Promise) {
+  fun getInstalledApps(promise: Promise) {
+    appScanExecutor.execute {
+      try {
+        val pm = reactContext.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+          addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val resolveList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
+        } else {
+          @Suppress("DEPRECATION")
+          pm.queryIntentActivities(mainIntent, 0)
+        }
+
+        val seenPackages = HashSet<String>()
+        val items = ArrayList<Triple<String, String, String>>()
+        for (ri in resolveList) {
+          val pkg = ri.activityInfo?.packageName?.trim() ?: continue
+          if (pkg.isEmpty() || seenPackages.contains(pkg)) continue
+          if (FocusAppBlockerEngine.isProtectedPackage(reactContext, pkg)) continue
+          seenPackages.add(pkg)
+
+          val label = try {
+            ri.loadLabel(pm)?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: pkg
+          } catch (_: Throwable) {
+            pkg
+          }
+          val cat = classifyAppCategory(pkg, ri.activityInfo?.applicationInfo)
+          items.add(Triple(pkg, label, cat))
+        }
+
+        items.sortWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.second })
+
+        val resultArr = Arguments.createArray()
+        for ((pkg, label, cat) in items) {
+          val map = Arguments.createMap().apply {
+            putString("packageName", pkg)
+            putString("displayName", label)
+            putString("category", cat)
+            encodeDrawableIconUri(pm, pkg)?.let { iconUri ->
+              putString("iconUri", iconUri)
+            }
+          }
+          resultArr.pushMap(map)
+        }
+        promise.resolve(resultArr)
+      } catch (t: Throwable) {
+        Log.e("FocusAppBlocker", "getInstalledApps failed: \${t.message}")
+        promise.resolve(Arguments.createArray())
+      }
+    }
+  }
+
+  @ReactMethod
+  fun setBlockedApps(
+    packages: ReadableArray,
+    active: Boolean,
+    allowEmergencyExit: Boolean,
+    promise: Promise
+  ) {
     try {
       val list = ArrayList<String>()
       for (i in 0 until packages.size()) {
@@ -2880,18 +3064,19 @@ class FocusAppBlockerModule(
         }
       }
       FocusAppBlockerEngine.reactContextRef = reactContext
-      FocusAppBlockerEngine.updateBlockedPackages(list, active)
+      FocusAppBlockerEngine.updateBlockedPackages(list, active, allowEmergencyExit)
 
       if (FocusSessionForegroundService.isSessionRunning) {
         val intent = Intent(reactContext, FocusSessionForegroundService::class.java).apply {
           action = FocusSessionForegroundService.ACTION_UPDATE_BLOCKER
           putStringArrayListExtra(FocusSessionForegroundService.EXTRA_BLOCKED_PACKAGES, list)
           putExtra(FocusSessionForegroundService.EXTRA_BLOCKER_ACTIVE, active)
+          putExtra(FocusSessionForegroundService.EXTRA_ALLOW_EMERGENCY_EXIT, allowEmergencyExit)
         }
         reactContext.startService(intent)
       }
       promise.resolve(true)
-    } catch (e: Exception) {
+    } catch (_: Throwable) {
       promise.resolve(false)
     }
   }
@@ -3224,6 +3409,7 @@ class FocusSessionServiceModule(
     plannedSeconds: Int,
     deadlineMs: Double,
     blockedPackages: ReadableArray?,
+    allowEmergencyExit: Boolean,
     promise: Promise
   ) {
     try {
@@ -3244,6 +3430,7 @@ class FocusSessionServiceModule(
         putExtra(FocusSessionForegroundService.EXTRA_PLANNED_SECONDS, plannedSeconds)
         putExtra(FocusSessionForegroundService.EXTRA_DEADLINE_MS, deadlineMs.toLong())
         putStringArrayListExtra(FocusSessionForegroundService.EXTRA_BLOCKED_PACKAGES, pkgList)
+        putExtra(FocusSessionForegroundService.EXTRA_ALLOW_EMERGENCY_EXIT, allowEmergencyExit)
       }
       ContextCompat.startForegroundService(reactContext, intent)
       promise.resolve(true)
@@ -3446,6 +3633,29 @@ module.exports = function withFocusAlarm(config) {
 
     for (const permission of REQUIRED_ANDROID_PERMISSIONS) {
       ensurePermission(manifest, permission);
+    }
+
+    // Play-Protect-safe <queries> intent allowing PackageManager to list all launchable user apps
+    // & real icons (StayFree-style app picker) via standard launcher intent filtering.
+    if (!Array.isArray(manifest.queries)) {
+      manifest.queries = [];
+    }
+    const hasLauncherQuery = manifest.queries.some((q) =>
+      Array.isArray(q?.intent) &&
+      q.intent.some((it) =>
+        Array.isArray(it?.category) &&
+        it.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.LAUNCHER'),
+      ),
+    );
+    if (!hasLauncherQuery) {
+      manifest.queries.push({
+        intent: [
+          {
+            action: [{ $: { 'android:name': 'android.intent.action.MAIN' } }],
+            category: [{ $: { 'android:name': 'android.intent.category.LAUNCHER' } }],
+          },
+        ],
+      });
     }
 
     const application = manifest.application?.[0];

@@ -19,6 +19,7 @@ interface FocusSessionServiceNativeModule {
     plannedSeconds: number,
     deadlineMs: number,
     blockedPackages: string[],
+    allowEmergencyExit: boolean,
   ) => Promise<boolean>;
   pauseTracking: (remainingSeconds: number) => Promise<boolean>;
   stopTracking: () => Promise<boolean>;
@@ -39,6 +40,7 @@ export async function startLiveCountdownService(params: {
   plannedSeconds: number;
   deadlineMs?: number | null;
   blockedPackages?: string[];
+  allowEmergencyExit?: boolean;
 }): Promise<void> {
   if (Platform.OS !== 'android' || !nativeService?.startTracking) return;
   try {
@@ -50,6 +52,7 @@ export async function startLiveCountdownService(params: {
       Math.max(60, Math.round(params.plannedSeconds)),
       params.deadlineMs && Number.isFinite(params.deadlineMs) ? params.deadlineMs : 0,
       params.blockedPackages ?? [],
+      params.allowEmergencyExit !== false,
     );
   } catch {
     // Non-fatal if OS restricts foreground service start
