@@ -1099,7 +1099,7 @@ class FocusSessionForegroundService : Service() {
           initialBlocked.isNotEmpty(),
           emergencyExitAllowed
         )
-        FocusExitLockController.releaseLock(applicationContext)
+        FocusExitLockController.releaseLock(applicationContext, null)
 
         isTrackingActive = true
         isPaused = false
@@ -1313,7 +1313,7 @@ class FocusSessionForegroundService : Service() {
     isSessionRunning = false
     isSessionPaused = false
     FocusAppBlockerEngine.clear()
-    FocusExitLockController.releaseLock(applicationContext)
+    FocusExitLockController.releaseLock(applicationContext, null)
     handler.removeCallbacks(tickRunnable)
     handler.removeCallbacks(blockerPollRunnable)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -2744,11 +2744,18 @@ import com.google.mlkit.vision.label.ImageLabeling
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Coordinates Play-Protect-safe Home/Recents Foreground Re-Anchor Lock during the bounded
- * automatic session alarm window (max 65s safety auto-expiry). Guarantees immediate release on
- * object verification, explicit Skip, untouched-alarm timeout, or session end.
+ * Strictly scoped Alarm Gate exit-lock controller:
+ * - Active ONLY while the AI Camera Gate alarm screen is mounted and awaiting verification.
+ * - Registers its temporary ActivityLifecycleCallbacks ONLY during activateLock() and
+ *   unregisters them immediately inside releaseLock() and onDestroy().
+ * - Uses monotonic lockGeneration tokens so no delayed UI-thread runnable can ever re-pin
+ *   or hide system bars after releaseLock() has been called.
+ * - Resolves disableAlarmExitLock() ONLY AFTER stopLockTask() and system bar restoration
+ *   finish on the UI thread, guaranteeing Home, Active Focus, and all other screens allow
+ *   free bottom-swipe / Home / app-switching navigation.
  */
 object FocusExitLockController {
   const val EXTRA_ALARM_TASK_ID = "EXTRA_ALARM_TASK_ID"
@@ -2757,30 +2764,20 @@ object FocusExitLockController {
   private const val KEY_CONSUMED_TOKENS = "consumed_alarm_tokens"
   private const val KEY_SKIP_PREFIX = "skip_until_"
 
+  private val lockGeneration = AtomicLong(0L)
   @Volatile var isAlarmGateLockActive: Boolean = false
   @Volatile var lockedTaskId: String = ""
   @Volatile var lockedTargetItem: String = "book"
   @Volatile var suppressUntilElapsedMs: Long = 0L
-  @Volatile var isMainActivityResumed: Boolean = false
-  @Volatile private var lifecycleRegistered: Boolean = false
+  @Volatile var isMainActivityResumed: Boolean = true
   private var currentActivityRef: WeakReference<Activity>? = null
+  private var scopedLifecycleCallbacks: Application.ActivityLifecycleCallbacks? = null
+  private var registeredAppRef: Application? = null
 
   private val mainHandler = Handler(Looper.getMainLooper())
   private var appContextRef: Context? = null
 
-  private val reanchorRunnable = object : Runnable {
-    override fun run() {
-      val ctx = appContextRef ?: return
-      if (!isAlarmGateLockActive) return
-      val nowElapsed = SystemClock.elapsedRealtime()
-      if (!isMainActivityResumed && nowElapsed >= suppressUntilElapsedMs) {
-        bringAlarmGateToFront(ctx)
-      }
-      if (isAlarmGateLockActive) {
-        mainHandler.postDelayed(this, 240L)
-      }
-    }
-  }
+  private var activeReanchorRunnable: Runnable? = null
 
   private fun prefs(context: Context) =
     context.applicationContext.getSharedPreferences(ALARM_STATE_PREFS, Context.MODE_PRIVATE)
@@ -2819,15 +2816,29 @@ object FocusExitLockController {
   fun shouldDropIncomingAlarmIntent(context: Context, incoming: Intent?): Boolean {
     if (!isAlarmGateIntent(incoming)) return false
     val nonNull = incoming!!
-    if ((nonNull.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return true
-    if (FocusSessionForegroundService.isSessionRunning) return true
+
+    // Guardrail (Fix 1): ALWAYS ignore stale alarm intents re-delivered from Android Recents
+    if ((nonNull.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+      return true
+    }
+
+    if (FocusSessionForegroundService.isSessionRunning) {
+      return true
+    }
+
     val token = extractAlarmTokenFromIntent(nonNull)
     if (token.isNotEmpty()) {
       val consumed = prefs(context).getStringSet(KEY_CONSUMED_TOKENS, emptySet()) ?: emptySet()
-      if (consumed.contains(token)) return true
+      if (consumed.contains(token)) {
+        return true
+      }
     }
+
     val taskId = extractTaskIdFromIntent(nonNull)
-    if (taskId.isNotEmpty() && isTaskSkippedUntilFuture(context, taskId)) return true
+    if (taskId.isNotEmpty() && isTaskSkippedUntilFuture(context, taskId)) {
+      return true
+    }
+
     return false
   }
 
@@ -2838,7 +2849,9 @@ object FocusExitLockController {
     try {
       val p = prefs(context)
       val existing = p.getStringSet(KEY_CONSUMED_TOKENS, emptySet())?.toMutableSet() ?: mutableSetOf()
-      if (existing.size > 40) existing.clear()
+      if (existing.size > 40) {
+        existing.clear()
+      }
       existing.add(token)
       p.edit().putStringSet(KEY_CONSUMED_TOKENS, existing).apply()
     } catch (_: Throwable) {
@@ -2855,7 +2868,8 @@ object FocusExitLockController {
       val p = prefs(context)
       val editor = p.edit()
       val act = activity ?: currentActivityRef?.get()
-      val currentToken = extractAlarmTokenFromIntent(act?.intent)
+      val currentIntent = act?.intent
+      val currentToken = extractAlarmTokenFromIntent(currentIntent)
       if (currentToken.isNotEmpty()) {
         val existing = p.getStringSet(KEY_CONSUMED_TOKENS, emptySet())?.toMutableSet() ?: mutableSetOf()
         if (existing.size > 40) existing.clear()
@@ -2870,6 +2884,8 @@ object FocusExitLockController {
         }
       }
       editor.commit()
+
+      // Clear stale launch Intent extras on MainActivity immediately (setIntent(Intent()))
       if (act != null && !act.isFinishing) {
         act.runOnUiThread {
           try {
@@ -2878,14 +2894,31 @@ object FocusExitLockController {
           }
         }
       }
-    } catch (_: Throwable) {
+
+      // Cancel any lingering alarm notifications
+      try {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.cancel(9201)
+        nm?.cancel(9202)
+      } catch (_: Throwable) {
+      }
+    } catch (e: Throwable) {
+      Log.w("FocusExitLock", "clearPendingAlarmIntent skipped: \${e.message}")
     }
   }
 
+  /**
+   * Called on MainActivity.onResume strictly for:
+   * 1) Dropping stale Recents alarm intents (Fix 1)
+   * 2) Anti-trap safety: if AI Camera Gate lock is NOT active, defensively unpin any
+   *    lingering Lock Task mode and restore normal system bars.
+   * NEVER starts lock task or hides system bars here.
+   */
   fun onMainActivityResumed(activity: Activity) {
     currentActivityRef = WeakReference(activity)
     appContextRef = activity.applicationContext
     isMainActivityResumed = true
+
     if (shouldDropIncomingAlarmIntent(activity.applicationContext, activity.intent)) {
       try {
         activity.intent = Intent()
@@ -2894,90 +2927,193 @@ object FocusExitLockController {
     } else if (isAlarmGateIntent(activity.intent)) {
       markAlarmTokenHandled(activity.applicationContext, activity.intent)
     }
+
+    if (!isAlarmGateLockActive || FocusSessionForegroundService.isSessionRunning) {
+      ensureUnlockedOnUiThread(activity)
+    }
   }
 
-  private fun applyImmersiveStickyBars(activity: Activity) {
+  private fun isCurrentlyInLockTask(activity: Activity): Boolean {
+    return try {
+      val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        (am?.lockTaskModeState ?: ActivityManager.LOCK_TASK_MODE_NONE) != ActivityManager.LOCK_TASK_MODE_NONE
+      } else {
+        @Suppress("DEPRECATION")
+        am?.isInLockTaskMode == true
+      }
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  private fun ensureUnlockedOnUiThread(activity: Activity) {
+    if (!isCurrentlyInLockTask(activity)) return
     activity.runOnUiThread {
-      try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-          val controller = activity.window?.insetsController
-          controller?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-          controller?.hide(WindowInsets.Type.systemBars())
-        } else {
-          @Suppress("DEPRECATION")
-          activity.window?.decorView?.systemUiVisibility = (
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-              View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-              View.SYSTEM_UI_FLAG_FULLSCREEN
-            )
+      if (isAlarmGateLockActive) return@runOnUiThread
+      stopLockTaskUnconditionally(activity)
+      restoreSystemBarsImmediate(activity)
+      clearAlarmWindowFlagsImmediate(activity)
+    }
+  }
+
+  private fun applyImmersiveStickyBarsImmediate(activity: Activity) {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val controller = activity.window?.insetsController
+        controller?.systemBarsBehavior =
+          WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller?.hide(WindowInsets.Type.systemBars())
+      } else {
+        @Suppress("DEPRECATION")
+        activity.window?.decorView?.systemUiVisibility = (
+          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+          )
+      }
+    } catch (e: Throwable) {
+      Log.w("FocusExitLock", "Immersive sticky bars skipped: \${e.message}")
+    }
+  }
+
+  private fun restoreSystemBarsImmediate(activity: Activity) {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val controller = activity.window?.insetsController
+        controller?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_DEFAULT
+        controller?.show(WindowInsets.Type.systemBars())
+      } else {
+        @Suppress("DEPRECATION")
+        activity.window?.decorView?.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun setAlarmWindowFlagsImmediate(activity: Activity) {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+        activity.setShowWhenLocked(true)
+        activity.setTurnScreenOn(true)
+      } else {
+        @Suppress("DEPRECATION")
+        activity.window?.addFlags(
+          android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+            android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        )
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun clearAlarmWindowFlagsImmediate(activity: Activity) {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+        activity.setShowWhenLocked(false)
+        activity.setTurnScreenOn(false)
+      } else {
+        @Suppress("DEPRECATION")
+        activity.window?.clearFlags(
+          android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+            android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        )
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun stopLockTaskUnconditionally(activity: Activity) {
+    try {
+      activity.stopLockTask()
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun registerScopedAlarmCallbacks(app: Application, generation: Long) {
+    unregisterScopedAlarmCallbacks()
+    val callbacks = object : Application.ActivityLifecycleCallbacks {
+      override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+        if (activity.javaClass.simpleName == "MainActivity") {
+          currentActivityRef = WeakReference(activity)
         }
+      }
+
+      override fun onActivityStarted(activity: Activity) {}
+
+      override fun onActivityResumed(activity: Activity) {
+        if (activity.javaClass.simpleName == "MainActivity") {
+          currentActivityRef = WeakReference(activity)
+          isMainActivityResumed = true
+          if (isAlarmGateLockActive && lockGeneration.get() == generation && !FocusSessionForegroundService.isSessionRunning) {
+            applyImmersiveStickyBarsImmediate(activity)
+          }
+        }
+      }
+
+      override fun onActivityPaused(activity: Activity) {
+        if (activity.javaClass.simpleName == "MainActivity") {
+          isMainActivityResumed = false
+          if (isAlarmGateLockActive && lockGeneration.get() == generation && !FocusSessionForegroundService.isSessionRunning) {
+            onScopedGateLeaveAttempt(activity.applicationContext, generation)
+          }
+        }
+      }
+
+      override fun onActivityStopped(activity: Activity) {
+        if (activity.javaClass.simpleName == "MainActivity") {
+          isMainActivityResumed = false
+          if (isAlarmGateLockActive && lockGeneration.get() == generation && !FocusSessionForegroundService.isSessionRunning) {
+            onScopedGateLeaveAttempt(activity.applicationContext, generation)
+          }
+        }
+      }
+
+      override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+
+      override fun onActivityDestroyed(activity: Activity) {
+        if (activity.javaClass.simpleName == "MainActivity") {
+          releaseLock(activity.applicationContext, activity)
+        }
+      }
+    }
+    registeredAppRef = app
+    scopedLifecycleCallbacks = callbacks
+    app.registerActivityLifecycleCallbacks(callbacks)
+  }
+
+  private fun unregisterScopedAlarmCallbacks() {
+    val cb = scopedLifecycleCallbacks
+    val app = registeredAppRef
+    scopedLifecycleCallbacks = null
+    registeredAppRef = null
+    if (cb != null && app != null) {
+      try {
+        app.unregisterActivityLifecycleCallbacks(cb)
       } catch (_: Throwable) {
       }
     }
   }
 
-  private fun restoreSystemBars(activity: Activity) {
-    activity.runOnUiThread {
-      try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-          val controller = activity.window?.insetsController
-          controller?.show(WindowInsets.Type.systemBars())
-          controller?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_DEFAULT
-        } else {
-          @Suppress("DEPRECATION")
-          activity.window?.decorView?.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
-        }
-      } catch (_: Throwable) {
-      }
-    }
-  }
-
-  fun ensureLifecycleRegistered(app: Application) {
-    appContextRef = app.applicationContext
-    if (lifecycleRegistered) return
-    synchronized(this) {
-      if (lifecycleRegistered) return
-      lifecycleRegistered = true
-      app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
-        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
-          if (activity.javaClass.simpleName == "MainActivity") {
-            currentActivityRef = WeakReference(activity)
-          }
-        }
-        override fun onActivityStarted(activity: Activity) {}
-        override fun onActivityResumed(activity: Activity) {
-          if (activity.javaClass.simpleName == "MainActivity") {
-            onMainActivityResumed(activity)
-          }
-        }
-        override fun onActivityPaused(activity: Activity) {
-          if (activity.javaClass.simpleName == "MainActivity") {
-            isMainActivityResumed = false
-            onUserAttemptedLeave(activity.applicationContext)
-          }
-        }
-        override fun onActivityStopped(activity: Activity) {
-          if (activity.javaClass.simpleName == "MainActivity") {
-            isMainActivityResumed = false
-            onUserAttemptedLeave(activity.applicationContext)
-          }
-        }
-        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
-        override fun onActivityDestroyed(activity: Activity) {}
-      })
-    }
-  }
-
-  fun onUserAttemptedLeave(context: Context) {
-    if (!isAlarmGateLockActive) return
+  private fun onScopedGateLeaveAttempt(context: Context, generation: Long) {
+    if (!isAlarmGateLockActive || lockGeneration.get() != generation) return
+    if (FocusSessionForegroundService.isSessionRunning) return
     if (SystemClock.elapsedRealtime() < suppressUntilElapsedMs) return
-    bringAlarmGateToFront(context)
+    bringAlarmGateToFront(context, generation)
   }
 
-  private fun bringAlarmGateToFront(context: Context) {
-    if (!isAlarmGateLockActive) return
+  private fun bringAlarmGateToFront(context: Context, generation: Long) {
+    if (!isAlarmGateLockActive || lockGeneration.get() != generation) return
+    if (FocusSessionForegroundService.isSessionRunning) return
+
     mainHandler.post {
-      if (!isAlarmGateLockActive) return@post
+      if (!isAlarmGateLockActive || lockGeneration.get() != generation) return@post
+      if (FocusSessionForegroundService.isSessionRunning) return@post
+
+      // 1. Bring existing MainActivity task directly to front without injecting a stale alarm URI
       try {
         val act = currentActivityRef?.get()
         if (act != null && !act.isFinishing) {
@@ -2986,6 +3122,8 @@ object FocusExitLockController {
         }
       } catch (_: Throwable) {
       }
+
+      // 2. Foreground-service-backed Activity re-anchor (no alarm=1 URI extra so Recents stays clean)
       try {
         val reanchorIntent = Intent(context, MainActivity::class.java).apply {
           addFlags(
@@ -2996,27 +3134,49 @@ object FocusExitLockController {
           )
         }
         context.startActivity(reanchorIntent)
-      } catch (_: Exception) {
+      } catch (e: Exception) {
+        Log.w("FocusExitLock", "Re-anchor startActivity skipped: \${e.message}")
       }
     }
   }
 
   fun activateLock(context: Context, activity: Activity?, taskId: String, targetItem: String) {
+    // Never activate alarm exit lock while a focus session countdown is already running
+    if (FocusSessionForegroundService.isSessionRunning) return
+
     appContextRef = context.applicationContext
     val resolvedActivity = activity ?: currentActivityRef?.get()
-    if (resolvedActivity != null) currentActivityRef = WeakReference(resolvedActivity)
+    if (resolvedActivity != null) {
+      currentActivityRef = WeakReference(resolvedActivity)
+    }
+
+    val myGen = lockGeneration.incrementAndGet()
     lockedTaskId = taskId
     lockedTargetItem = targetItem.ifEmpty { "book" }
     isAlarmGateLockActive = true
-    if (resolvedActivity != null) {
-      applyImmersiveStickyBars(resolvedActivity)
+
+    val app = context.applicationContext as? Application
+    if (app != null) {
+      registerScopedAlarmCallbacks(app, myGen)
+    }
+
+    if (resolvedActivity != null && !resolvedActivity.isFinishing && !resolvedActivity.isDestroyed) {
       resolvedActivity.runOnUiThread {
+        if (!isAlarmGateLockActive || lockGeneration.get() != myGen) return@runOnUiThread
+        if (resolvedActivity.isFinishing || resolvedActivity.isDestroyed) return@runOnUiThread
+        setAlarmWindowFlagsImmediate(resolvedActivity)
+        applyImmersiveStickyBarsImmediate(resolvedActivity)
         try {
-          resolvedActivity.startLockTask()
-        } catch (_: Throwable) {
+          if (!isCurrentlyInLockTask(resolvedActivity)) {
+            resolvedActivity.startLockTask()
+          }
+        } catch (e: Throwable) {
+          Log.w("FocusExitLock", "startLockTask skipped: \${e.message}")
         }
       }
     }
+
+    // Start foreground re-anchor service strictly for the Alarm Gate window
     try {
       if (!FocusSessionForegroundService.isSessionRunning) {
         val svcIntent = Intent(context.applicationContext, FocusSessionForegroundService::class.java).apply {
@@ -3026,28 +3186,47 @@ object FocusExitLockController {
       }
     } catch (_: Throwable) {
     }
-    mainHandler.post {
-      if (!isAlarmGateLockActive) return@post
-      mainHandler.removeCallbacks(reanchorRunnable)
-      mainHandler.postDelayed(reanchorRunnable, 240L)
-    }
-  }
 
-  fun releaseLock(context: Context?) {
-    isAlarmGateLockActive = false
-    suppressUntilElapsedMs = 0L
-    mainHandler.removeCallbacks(reanchorRunnable)
-    currentActivityRef?.get()?.let { act ->
-      act.runOnUiThread {
-        try {
-          act.stopLockTask()
-        } catch (_: Throwable) {
+    activeReanchorRunnable?.let { mainHandler.removeCallbacks(it) }
+    val runnable = object : Runnable {
+      override fun run() {
+        val ctx = appContextRef ?: return
+        if (!isAlarmGateLockActive || lockGeneration.get() != myGen || FocusSessionForegroundService.isSessionRunning) {
+          return
+        }
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (!isMainActivityResumed && nowElapsed >= suppressUntilElapsedMs) {
+          bringAlarmGateToFront(ctx, myGen)
+        }
+        if (isAlarmGateLockActive && lockGeneration.get() == myGen) {
+          mainHandler.postDelayed(this, 240L)
         }
       }
-      restoreSystemBars(act)
     }
+    activeReanchorRunnable = runnable
+    mainHandler.postDelayed(runnable, 240L)
+  }
+
+  fun releaseLock(
+    context: Context?,
+    activity: Activity? = null,
+    onComplete: (() -> Unit)? = null
+  ) {
+    // 1. Immediately invalidate generation & flip flag so ZERO queued callbacks can re-activate
+    val releaseGen = lockGeneration.incrementAndGet()
+    val wasActive = isAlarmGateLockActive
+    isAlarmGateLockActive = false
+    suppressUntilElapsedMs = 0L
+    lockedTaskId = ""
+
+    // 2. Cancel all pending re-anchor runnables and unregister scoped lifecycle callbacks
+    activeReanchorRunnable?.let { mainHandler.removeCallbacks(it) }
+    activeReanchorRunnable = null
+    unregisterScopedAlarmCallbacks()
+
+    // 3. Stop foreground alarm re-anchor service if not running a focus session countdown
     val ctx = context?.applicationContext ?: appContextRef
-    if (ctx != null && !FocusSessionForegroundService.isSessionRunning) {
+    if (ctx != null && !FocusSessionForegroundService.isSessionRunning && wasActive) {
       try {
         val stopSvc = Intent(ctx, FocusSessionForegroundService::class.java).apply {
           action = FocusSessionForegroundService.ACTION_STOP_ALARM_REANCHOR
@@ -3056,19 +3235,48 @@ object FocusExitLockController {
       } catch (_: Throwable) {
       }
     }
+
+    val act = activity ?: currentActivityRef?.get()
+    if (act != null && !act.isFinishing && !act.isDestroyed) {
+      val needsUiTeardown = wasActive || isCurrentlyInLockTask(act)
+      if (!needsUiTeardown) {
+        onComplete?.invoke()
+        return
+      }
+      act.runOnUiThread {
+        // Only tear down if a brand-new alarm gate didn't legitimately activate since releaseGen
+        if (lockGeneration.get() == releaseGen && !isAlarmGateLockActive) {
+          stopLockTaskUnconditionally(act)
+          restoreSystemBarsImmediate(act)
+          clearAlarmWindowFlagsImmediate(act)
+        }
+        onComplete?.invoke()
+      }
+
+      // Anti-trap safety: defensive second pass in case Android finished a screen-pinning
+      // transition slightly after releaseLock() was invoked.
+      mainHandler.postDelayed({
+        if (lockGeneration.get() == releaseGen && !isAlarmGateLockActive && !act.isFinishing && !act.isDestroyed) {
+          act.runOnUiThread {
+            if (lockGeneration.get() == releaseGen && !isAlarmGateLockActive) {
+              if (isCurrentlyInLockTask(act)) {
+                stopLockTaskUnconditionally(act)
+              }
+              restoreSystemBarsImmediate(act)
+              clearAlarmWindowFlagsImmediate(act)
+            }
+          }
+        }
+      }, 250L)
+    } else {
+      onComplete?.invoke()
+    }
   }
 }
 
 class FocusExitLockModule(
   private val reactContext: ReactApplicationContext
 ) : ReactContextBaseJavaModule(reactContext) {
-
-  init {
-    val app = reactContext.applicationContext as? Application
-    if (app != null) {
-      FocusExitLockController.ensureLifecycleRegistered(app)
-    }
-  }
 
   override fun getName(): String = "FocusExitLock"
 
@@ -3090,8 +3298,9 @@ class FocusExitLockModule(
   @ReactMethod
   fun disableAlarmExitLock(promise: Promise) {
     try {
-      FocusExitLockController.releaseLock(reactContext)
-      promise.resolve(true)
+      FocusExitLockController.releaseLock(reactContext, reactContext.currentActivity) {
+        promise.resolve(true)
+      }
     } catch (e: Exception) {
       promise.resolve(false)
     }
@@ -4060,7 +4269,8 @@ module.exports = function withFocusAlarm(config) {
     return modConfig;
   });
 
-  // 3. MainActivity runtime window flags + onUserLeaveHint Home/Recents exit-lock hook
+  // 3. MainActivity stale Recents intent sanitization & onDestroy anti-trap lock cleanup.
+  //    NO global onUserLeaveHint relaunch loops, NO app-wide gesture locks, NO global screen pinning.
   config = withMainActivity(config, (modConfig) => {
     const { language } = modConfig.modResults;
     if (language === 'kt') {
@@ -4076,6 +4286,7 @@ module.exports = function withFocusAlarm(config) {
         false,
       );
 
+      // Sanitize stale Recents alarm intents BEFORE super.onCreate(null) so React/Expo Router never sees them
       let updated = mergeContents({
         src: withImports,
         tag: 'procrastistop-sanitize-launch-intent',
@@ -4091,6 +4302,7 @@ module.exports = function withFocusAlarm(config) {
         ].join('\n'),
       }).contents;
 
+      // Only apply lockscreen wake flags when launched by an active alarm intent
       updated = mergeContents({
         src: updated,
         tag: 'procrastistop-lockscreen-flags',
@@ -4098,24 +4310,25 @@ module.exports = function withFocusAlarm(config) {
         anchor: /super\.onCreate\(null\)/,
         offset: 1,
         newSrc: [
-          '    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {',
-          '      setShowWhenLocked(true)',
-          '      setTurnScreenOn(true)',
-          '      val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager',
-          '      if (intent?.data?.getQueryParameter("alarm") == "1" || intent?.data?.getQueryParameter("autoStart") == "1") {',
+          '    val isIncomingAlarm = intent?.data?.getQueryParameter("alarm") == "1" || intent?.data?.getQueryParameter("autoStart") == "1"',
+          '    if (isIncomingAlarm) {',
+          '      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {',
+          '        setShowWhenLocked(true)',
+          '        setTurnScreenOn(true)',
+          '        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager',
           '        km?.requestDismissKeyguard(this, null)',
+          '      } else {',
+          '        @Suppress("DEPRECATION")',
+          '        window.addFlags(',
+          '          WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or',
+          '            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON',
+          '        )',
           '      }',
-          '    } else {',
-          '      @Suppress("DEPRECATION")',
-          '      window.addFlags(',
-          '        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or',
-          '          WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON',
-          '      )',
           '    }',
         ].join('\n'),
       }).contents;
 
-      if (!updated.includes('override fun onUserLeaveHint')) {
+      if (!updated.includes('override fun onNewIntent')) {
         const lastBrace = updated.lastIndexOf('}');
         if (lastBrace !== -1) {
           const hookBlock = [
@@ -4135,9 +4348,9 @@ module.exports = function withFocusAlarm(config) {
             '    FocusExitLockController.onMainActivityResumed(this)',
             '  }',
             '',
-            '  override fun onUserLeaveHint() {',
-            '    super.onUserLeaveHint()',
-            '    FocusExitLockController.onUserAttemptedLeave(applicationContext)',
+            '  override fun onDestroy() {',
+            '    FocusExitLockController.releaseLock(applicationContext, this)',
+            '    super.onDestroy()',
             '  }',
             '',
           ].join('\n');

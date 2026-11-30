@@ -283,10 +283,17 @@ export default function CameraCheckpointScreen() {
     })();
   }, [isStaleSkippedAlarm, linkedTask?.id, linkedTask?.rescheduledStartAt]);
 
-  // Version 9 Item #7: Activate Android Screen Pinning + Home/Recents Foreground Re-Anchor Lock
-  // during automatic session alarms, and ALWAYS release cleanly on unmount/verification/skip.
+  // Strictly scope bottom-swipe / screen-pinning exit lock ONLY to AI Camera Gate while
+  // actively mounted, focused, and awaiting verification (never after verified or skipped).
   useEffect(() => {
-    if (!isAlarmMode || isStaleSkippedAlarm || !isScreenFocused || verified || !permission?.granted) {
+    if (
+      !isAlarmMode ||
+      isStaleSkippedAlarm ||
+      !isScreenFocused ||
+      verified ||
+      exitHandled ||
+      !permission?.granted
+    ) {
       return;
     }
     void enableAlarmExitLock(linkedTask?.id ?? null, targetItem);
@@ -298,10 +305,19 @@ export default function CameraCheckpointScreen() {
     isStaleSkippedAlarm,
     isScreenFocused,
     verified,
+    exitHandled,
     permission?.granted,
     linkedTask?.id,
     targetItem,
   ]);
+
+  // Anti-trap safety guardrail: unconditionally tear down all exit locks on unmount
+  useEffect(() => {
+    return () => {
+      allowExitRef.current = true;
+      void disableAlarmExitLock();
+    };
+  }, []);
 
   // Track active camera hover time on AI Camera Gate; unlock Skip button strictly after 30 seconds
   const isCameraHoverActive =
@@ -340,6 +356,19 @@ export default function CameraCheckpointScreen() {
     setAlarmRinging(false);
     await stopFocusAlarmSound();
   }, []);
+
+  /**
+   * Immediately tears down all native exit locks (stopLockTask, system bars, window flags,
+   * scoped lifecycle callbacks) and navigation gesture interceptors BEFORE leaving AI Camera Gate.
+   */
+  const releaseAllGateLocks = useCallback(async () => {
+    allowExitRef.current = true;
+    const nav = navigation as unknown as {
+      setOptions?: (options: Record<string, unknown>) => void;
+    };
+    nav.setOptions?.({ gestureEnabled: true });
+    await disableAlarmExitLock();
+  }, [navigation]);
 
   const clearGateWarningToast = useCallback(() => {
     const currentToast = useSettingsStore.getState().toast;
@@ -380,7 +409,7 @@ export default function CameraCheckpointScreen() {
     setExitHandled(true);
     setTorchEnabled(false);
     setHoverElapsedSeconds(0);
-    await disableAlarmExitLock();
+    await releaseAllGateLocks();
     await silenceAlarm();
     await clearStaleLastNotificationResponse();
     clearGateWarningToast();
@@ -408,9 +437,9 @@ export default function CameraCheckpointScreen() {
       );
     }
 
-    allowExitRef.current = true;
     router.replace('/focus/completed');
   }, [
+    releaseAllGateLocks,
     silenceAlarm,
     clearGateWarningToast,
     missUntouchedAlarmAndReschedule,
@@ -438,7 +467,7 @@ export default function CameraCheckpointScreen() {
     };
   }, [isAlarmMode, alarmRinging, verified, isScreenFocused, handleUntouchedAlarmTimeout]);
 
-  // Focus-scoped Android hardware Back & swipe-back lock
+  // Focus-scoped Android hardware Back & swipe-back lock (strictly active ONLY while awaiting verification)
   useFocusEffect(
     useCallback(() => {
       setIsScreenFocused(true);
@@ -454,11 +483,10 @@ export default function CameraCheckpointScreen() {
         ) => () => void;
       };
 
-      if (isGateMode) {
-        nav.setOptions({ gestureEnabled: false });
-      }
+      const shouldBlockNav = isGateMode && !verified && !exitHandled;
+      nav.setOptions({ gestureEnabled: !shouldBlockNav });
 
-      const beforeRemoveSub = isGateMode
+      const beforeRemoveSub = shouldBlockNav
         ? nav.addListener('beforeRemove', (e) => {
             if (allowExitRef.current) return;
             e.preventDefault();
@@ -467,7 +495,7 @@ export default function CameraCheckpointScreen() {
         : null;
 
       const backSub =
-        isGateMode && Platform.OS === 'android'
+        shouldBlockNav && Platform.OS === 'android'
           ? BackHandler.addEventListener('hardwareBackPress', () => {
               if (allowExitRef.current || nav.isFocused?.() === false) {
                 return false;
@@ -480,19 +508,22 @@ export default function CameraCheckpointScreen() {
       return () => {
         setIsScreenFocused(false);
         setTorchEnabled(false);
+        nav.setOptions({ gestureEnabled: true });
         void disableAlarmExitLock();
         beforeRemoveSub?.();
         backSub?.remove();
         clearGateWarningToast();
       };
-    }, [isGateMode, navigation, notifyGateLocked, clearGateWarningToast]),
+    }, [isGateMode, verified, exitHandled, navigation, notifyGateLocked, clearGateWarningToast]),
   );
 
   const unlockAndStartFocusSession = useCallback(
     async (evaluation: LiveFrameEvaluation) => {
+      setExitHandled(true);
       setHoverElapsedSeconds(0);
       setTorchEnabled(false);
-      await disableAlarmExitLock();
+      // Immediately tear down all exit locks, screen pinning, and navigation interceptors BEFORE leaving
+      await releaseAllGateLocks();
       await clearPendingAlarmIntent(linkedTask?.id ?? null, 0);
       await silenceAlarm();
       await clearStaleLastNotificationResponse();
@@ -532,7 +563,6 @@ export default function CameraCheckpointScreen() {
           `${activeOpt.shortLabel} verified (${Math.round(evaluation.confidence * 100)}%) — focus timer started!`,
           'success',
         );
-        allowExitRef.current = true;
         router.replace('/focus/active');
         return;
       }
@@ -543,10 +573,10 @@ export default function CameraCheckpointScreen() {
         confidence: evaluation.confidence,
       });
       await exitCheckpointToActive();
-      allowExitRef.current = true;
       router.replace('/focus/active');
     },
     [
+      releaseAllGateLocks,
       silenceAlarm,
       clearGateWarningToast,
       isGateMode,
@@ -661,11 +691,14 @@ export default function CameraCheckpointScreen() {
     setTorchEnabled(false);
     setHoverElapsedSeconds(0);
     hideToast();
+
+    // Immediately release all exit locks, screen pinning, and navigation interceptors BEFORE leaving
+    await releaseAllGateLocks();
     await silenceAlarm();
     await clearStaleLastNotificationResponse();
 
     // Fix 1: Atomically persist Skipped + lastSkippedAt + rescheduledStartAt AND clear stale
-    // Android launch Intent extras (setIntent(Intent())) BEFORE releasing exit lock & closing gate.
+    // Android launch Intent extras (setIntent(Intent())) before navigating away.
     const { rescheduledForIso, markedMissed } = await skipTaskBeforeStart(
       linkedTask?.id ?? null,
       linkedTask?.title ?? 'Scheduled Focus Session',
@@ -690,7 +723,6 @@ export default function CameraCheckpointScreen() {
         'warning',
       );
     }
-    allowExitRef.current = true;
     if (router.canDismiss()) {
       router.dismissAll();
     }
@@ -699,11 +731,11 @@ export default function CameraCheckpointScreen() {
 
   const handleReturnMidSession = async () => {
     recordUserTouch();
+    setExitHandled(true);
     setTorchEnabled(false);
-    await disableAlarmExitLock();
+    await releaseAllGateLocks();
     clearGateWarningToast();
     await exitCheckpointToActive();
-    allowExitRef.current = true;
     router.replace('/focus/active');
   };
 
