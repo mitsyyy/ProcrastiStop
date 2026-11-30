@@ -11,22 +11,27 @@ import {
 import {
   addNotificationReceivedListener,
   addNotificationResponseReceivedListener,
+  DEFAULT_ACTION_IDENTIFIER,
   getLastNotificationResponseAsync,
 } from 'expo-notifications';
 import { router, Stack, usePathname } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useRef } from 'react';
-import { AppState, Platform } from 'react-native';
+import { AppState, Linking, Platform } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { Toast } from '@/components/ui/Toast';
 import {
   findTaskDueForAutoStart,
+  formatTimeShort,
+  formatUnskippableWindowLabel,
   getLocalDateKey,
   getTaskSessionDurationMinutes,
   isTaskClosedOrTerminal,
   isTaskPastDue,
+  isTaskUnskippable,
+  SNOOZE_DELAY_MS,
 } from '@/features/tasks/antiProcrastinationScheduler';
 import { useAppHydration } from '@/hooks/useAppHydration';
 import { useAppTheme } from '@/hooks/useAppTheme';
@@ -41,7 +46,11 @@ import {
   clearStaleLastNotificationResponse,
   configureNotificationHandler,
   dismissDeliveredNotifications,
+  dismissNotificationById,
   ensureAndroidNotificationChannel,
+  PRE_SESSION_ACTION_ON_THE_GO,
+  PRE_SESSION_ACTION_READY,
+  PRE_SESSION_ACTION_SNOOZE,
 } from '@/services/notifications/notificationService';
 import { useBlockerStore } from '@/store/blockerStore';
 import { useFocusStore } from '@/store/focusStore';
@@ -169,6 +178,145 @@ export default function RootLayout() {
     });
   }, []);
 
+  /**
+   * Version 10 Feature 2: Handles 5-minute pre-session notification action buttons:
+   * - Ready: immediately launches and enables the focus session right now
+   * - Snooze: reschedules +30 minutes later with a fresh 5-min warning (blocked if unskippable)
+   * - On-the-Go: starts the focus session immediately WITHOUT requiring the AI Camera Checkpoint
+   */
+  const handlePreSessionAction = useCallback(
+    async (
+      actionId: string,
+      taskId?: string,
+      scheduledStartMsRaw?: string | number,
+      notifId?: string,
+    ) => {
+      // Always cancel/dismiss the notification once an action button is tapped
+      if (notifId) {
+        await dismissNotificationById(notifId);
+      }
+      await clearStaleLastNotificationResponse();
+
+      const settingsState = useSettingsStore.getState();
+      const prefs = settingsState.preferences;
+      const showToast = settingsState.showToast;
+      const focusState = useFocusStore.getState();
+      const tasks = useTaskStore.getState().tasks;
+      const now = new Date();
+      const nowMs = now.getTime();
+
+      const targetTask =
+        (taskId ? tasks.find((t) => t.id === taskId) : undefined) ??
+        tasks.find((t) => !isTaskClosedOrTerminal(t, nowMs) && !isTaskPastDue(t, nowMs)) ??
+        null;
+
+      const durationMinutes = targetTask
+        ? getTaskSessionDurationMinutes(targetTask, prefs.focusDefaultMinutes)
+        : prefs.focusDefaultMinutes || 45;
+
+      const hasLiveSession =
+        focusState.activeSession?.status === 'active' ||
+        focusState.activeSession?.status === 'paused';
+
+      if (actionId === PRE_SESSION_ACTION_SNOOZE) {
+        if (!targetTask) {
+          showToast('No upcoming task found to snooze.', 'warning');
+          return;
+        }
+        if (isTaskUnskippable(targetTask, nowMs, durationMinutes, prefs.focusDefaultMinutes)) {
+          showToast(
+            `Snooze is locked within ${formatUnskippableWindowLabel(durationMinutes)} of the deadline.`,
+            'warning',
+          );
+          return;
+        }
+
+        const parsedSched = Number(scheduledStartMsRaw);
+        const baseStartMs =
+          Number.isFinite(parsedSched) && parsedSched > nowMs ? parsedSched : nowMs;
+        const snoozedStartMs = baseStartMs + SNOOZE_DELAY_MS;
+        const deadlineMs = targetTask.deadline ? new Date(targetTask.deadline).getTime() : null;
+
+        if (deadlineMs !== null && !Number.isNaN(deadlineMs) && snoozedStartMs >= deadlineMs) {
+          showToast('Cannot snooze past the task deadline.', 'warning');
+          return;
+        }
+
+        const snoozedIso = new Date(snoozedStartMs).toISOString();
+        await useTaskStore.getState().updateTask(targetTask.id, {
+          rescheduledStartAt: snoozedIso,
+          lastAutoStartedDate: getLocalDateKey(now),
+        });
+
+        showToast(
+          `Snoozed "${targetTask.title}" +30 min — starts at ${formatTimeShort(new Date(snoozedStartMs))} with a fresh 5-min warning.`,
+          'info',
+        );
+        return;
+      }
+
+      if (hasLiveSession) {
+        router.replace('/focus/active');
+        return;
+      }
+
+      if (actionId === PRE_SESSION_ACTION_ON_THE_GO) {
+        if (targetTask) {
+          await useTaskStore.getState().updateTask(targetTask.id, {
+            lastAutoStartedDate: getLocalDateKey(now),
+            rescheduledStartAt: null,
+            lastSkippedAt: null,
+            status: 'in_progress',
+          });
+        }
+        await focusState.startSession({
+          taskId: targetTask?.id ?? null,
+          taskTitleSnapshot: targetTask?.title ?? 'On-the-Go Focus Session',
+          plannedDurationMinutes: durationMinutes,
+          checkpointEnabled: false,
+        });
+        showToast(
+          `On-the-Go started "${targetTask?.title ?? 'Focus Session'}" without AI Camera Checkpoint.`,
+          'success',
+        );
+        router.replace('/focus/active');
+        return;
+      }
+
+      if (actionId === PRE_SESSION_ACTION_READY) {
+        if (targetTask) {
+          await useTaskStore.getState().updateTask(targetTask.id, {
+            lastAutoStartedDate: getLocalDateKey(now),
+            rescheduledStartAt: null,
+            lastSkippedAt: null,
+          });
+        }
+        if (prefs.checkpointEnabled) {
+          router.replace({
+            pathname: '/focus/checkpoint',
+            params: {
+              mode: 'gate',
+              duration: String(durationMinutes),
+              item: targetTask?.requiredCheckpointItem ?? 'book',
+              ...(targetTask ? { taskId: targetTask.id } : {}),
+            },
+          });
+          return;
+        }
+
+        await focusState.startSession({
+          taskId: targetTask?.id ?? null,
+          taskTitleSnapshot: targetTask?.title ?? 'Focus Session',
+          plannedDurationMinutes: durationMinutes,
+          checkpointEnabled: false,
+        });
+        showToast(`Focus session started for "${targetTask?.title ?? 'Focus Session'}".`, 'success');
+        router.replace('/focus/active');
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     if (ready) {
       void SplashScreen.hideAsync();
@@ -246,28 +394,76 @@ export default function RootLayout() {
       const response = await getLastNotificationResponseAsync();
       if (!response) return;
       const notifId = response.notification.request.identifier;
-      if (handledColdStartIdRef.current === notifId) return;
+      const actionId = response.actionIdentifier;
+      const responseKey = `${notifId}::${actionId}`;
+      if (handledColdStartIdRef.current === responseKey) return;
       const persistedHandledId = await readJsonItem<string>(LAST_HANDLED_NOTIF_KEY);
-      if (persistedHandledId === notifId) {
+      if (persistedHandledId === responseKey) {
         await clearStaleLastNotificationResponse();
         return;
       }
-      handledColdStartIdRef.current = notifId;
-      await writeJsonItem(LAST_HANDLED_NOTIF_KEY, notifId);
+      handledColdStartIdRef.current = responseKey;
+      await writeJsonItem(LAST_HANDLED_NOTIF_KEY, responseKey);
+      await dismissNotificationById(notifId);
       await clearStaleLastNotificationResponse();
 
       const data = response.notification.request.content.data;
       const kind = typeof data?.kind === 'string' ? data.kind : undefined;
       const taskId = typeof data?.taskId === 'string' ? data.taskId : undefined;
+      const scheduledStartMs =
+        typeof data?.scheduledStartMs === 'string' || typeof data?.scheduledStartMs === 'number'
+          ? data.scheduledStartMs
+          : undefined;
       const targetRoute = typeof data?.route === 'string' ? data.route : undefined;
+
+      if (
+        actionId === PRE_SESSION_ACTION_READY ||
+        actionId === PRE_SESSION_ACTION_SNOOZE ||
+        actionId === PRE_SESSION_ACTION_ON_THE_GO
+      ) {
+        await handlePreSessionAction(actionId, taskId, scheduledStartMs, notifId);
+        return;
+      }
 
       if (kind === 'auto_start' || data?.fullScreenAlarm === true) {
         await launchAutoStartAlarm(taskId);
-      } else if (targetRoute && targetRoute.startsWith('/')) {
+      } else if (actionId === DEFAULT_ACTION_IDENTIFIER && targetRoute && targetRoute.startsWith('/')) {
         router.push(targetRoute as never);
       }
     })();
-  }, [ready, launchAutoStartAlarm]);
+  }, [ready, launchAutoStartAlarm, handlePreSessionAction]);
+
+  // Handle native deep-link action buttons from SwipeKillAlarmReceiver 5-min pre-warning
+  useEffect(() => {
+    if (!ready || Platform.OS === 'web') return;
+
+    const handleIncomingUrl = (rawUrl: string | null | undefined) => {
+      if (!rawUrl || !rawUrl.includes('pre-session-action')) return;
+      try {
+        const parsed = new URL(rawUrl);
+        const actionParam = parsed.searchParams.get('action') || '';
+        const taskIdParam = parsed.searchParams.get('taskId') || undefined;
+        const schedParam = parsed.searchParams.get('scheduledStartMs') || undefined;
+        const mappedAction =
+          actionParam === 'ready'
+            ? PRE_SESSION_ACTION_READY
+            : actionParam === 'snooze'
+              ? PRE_SESSION_ACTION_SNOOZE
+              : actionParam === 'on_the_go'
+                ? PRE_SESSION_ACTION_ON_THE_GO
+                : '';
+        if (mappedAction) {
+          void handlePreSessionAction(mappedAction, taskIdParam, schedParam);
+        }
+      } catch {
+        // Ignore malformed deep links
+      }
+    };
+
+    void Linking.getInitialURL().then(handleIncomingUrl);
+    const urlSub = Linking.addEventListener('url', ({ url }) => handleIncomingUrl(url));
+    return () => urlSub.remove();
+  }, [ready, handlePreSessionAction]);
 
   // Handle foreground incoming auto-start alarm & user taps on background notifications
   useEffect(() => {
@@ -284,13 +480,28 @@ export default function RootLayout() {
 
     const responseSub = addNotificationResponseReceivedListener((response) => {
       const notifId = response.notification.request.identifier;
-      void writeJsonItem(LAST_HANDLED_NOTIF_KEY, notifId);
+      const actionId = response.actionIdentifier;
+      void writeJsonItem(LAST_HANDLED_NOTIF_KEY, `${notifId}::${actionId}`);
+      void dismissNotificationById(notifId);
       void clearStaleLastNotificationResponse();
 
       const data = response.notification.request.content.data;
       const kind = typeof data?.kind === 'string' ? data.kind : undefined;
       const taskId = typeof data?.taskId === 'string' ? data.taskId : undefined;
+      const scheduledStartMs =
+        typeof data?.scheduledStartMs === 'string' || typeof data?.scheduledStartMs === 'number'
+          ? data.scheduledStartMs
+          : undefined;
       const targetRoute = typeof data?.route === 'string' ? data.route : undefined;
+
+      if (
+        actionId === PRE_SESSION_ACTION_READY ||
+        actionId === PRE_SESSION_ACTION_SNOOZE ||
+        actionId === PRE_SESSION_ACTION_ON_THE_GO
+      ) {
+        void handlePreSessionAction(actionId, taskId, scheduledStartMs, notifId);
+        return;
+      }
 
       if (kind === 'auto_start' || data?.fullScreenAlarm === true) {
         void launchAutoStartAlarm(taskId);
@@ -306,7 +517,7 @@ export default function RootLayout() {
       receivedSub.remove();
       responseSub.remove();
     };
-  }, [launchAutoStartAlarm]);
+  }, [launchAutoStartAlarm, handlePreSessionAction]);
 
   if (!ready) {
     return null;
