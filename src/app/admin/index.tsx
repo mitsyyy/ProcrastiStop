@@ -644,6 +644,164 @@ export default function AdminPortalScreen() {
             </View>
           ) : null}
 
+          {/* 3. SESSION & AUDIT LOGS */}
+          {activeTab === 'logs' ? (
+            <View style={styles.sectionStack}>
+              <View
+                style={[
+                  styles.searchBox,
+                  { backgroundColor: palette.surfaceGlass, borderColor: palette.border },
+                ]}
+              >
+                <AppIcon name="search" size={16} color={palette.textMuted} />
+                <TextInput
+                  value={logSearch}
+                  onChangeText={setLogSearch}
+                  placeholder="Filter session logs by task title..."
+                  placeholderTextColor={palette.placeholder}
+                  style={[Typography.body, styles.searchInput, { color: palette.text }]}
+                />
+              </View>
+
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.filterRow}
+              >
+                {LOG_FILTERS.map((f) => {
+                  const active = logFilter === f.key;
+                  return (
+                    <Pressable
+                      key={f.key}
+                      onPress={() => setLogFilter(f.key)}
+                      style={[
+                        styles.filterChip,
+                        {
+                          backgroundColor: active ? palette.sageTint : palette.surfaceGlass,
+                          borderColor: active ? palette.accentMint : palette.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          Typography.small,
+                          {
+                            color: active ? palette.accentMint : palette.textSecondary,
+                            fontWeight: active ? '700' : '600',
+                          },
+                        ]}
+                      >
+                        {f.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+
+              <Card style={styles.detailCard}>
+                <View style={styles.rowBetween}>
+                  <Text style={[Typography.h3, { color: palette.text }]}>
+                    Focus Session Logs ({filteredSessions.length})
+                  </Text>
+                </View>
+                {filteredSessions.length > 0 ? (
+                  filteredSessions.slice(0, 30).map((s, idx, arr) => {
+                    const badge = getStatusBadgeStyle(s.status);
+                    return (
+                      <View
+                        key={s.id}
+                        style={[
+                          styles.listItemRow,
+                          idx < arr.length - 1 && {
+                            borderBottomWidth: StyleSheet.hairlineWidth,
+                            borderBottomColor: palette.borderSubtle,
+                          },
+                        ]}
+                      >
+                        <View style={styles.flexOne}>
+                          <Text
+                            style={[Typography.bodySemiBold, { color: palette.text }]}
+                            numberOfLines={1}
+                          >
+                            {s.taskTitleSnapshot}
+                          </Text>
+                          <Text style={[Typography.small, { color: palette.textMuted }]}>
+                            {Math.round(s.actualFocusSeconds / 60)}m / {s.plannedDurationMinutes}m Â·{' '}
+                            {s.pauseCount} pauses Â· {s.interruptionCount} blocks Â·{' '}
+                            {s.completedCheckpointCount}/{s.checkpointCount} AI scans
+                          </Text>
+                          <Text style={[Typography.small, { color: palette.textMuted }]}>
+                            {s.startedAt
+                              ? formatFullDateTime(s.startedAt)
+                              : s.endedAt
+                                ? formatFullDateTime(s.endedAt)
+                                : 'No timestamp'}
+                          </Text>
+                        </View>
+                        <View style={[styles.pill, { backgroundColor: badge.bg }]}>
+                          <Text
+                            style={[
+                              Typography.small,
+                              { color: badge.text, fontWeight: '700' },
+                            ]}
+                          >
+                            {s.status}
+                          </Text>
+                        </View>
+                      </View>
+                    );
+                  })
+                ) : (
+                  <Text style={[Typography.caption, { color: palette.textMuted }]}>
+                    No focus sessions match this filter.
+                  </Text>
+                )}
+              </Card>
+
+              {/* Admin Audit Trail */}
+              <Card style={styles.detailCard}>
+                <Text style={[Typography.h3, { color: palette.text }]}>
+                  Admin Audit Trail ({adminAuditLogs.length})
+                </Text>
+                {adminAuditLogs.length > 0 ? (
+                  adminAuditLogs.slice(0, 20).map((entry, idx, arr) => (
+                    <View
+                      key={entry.id}
+                      style={[
+                        styles.auditRow,
+                        idx < arr.length - 1 && {
+                          borderBottomWidth: StyleSheet.hairlineWidth,
+                          borderBottomColor: palette.borderSubtle,
+                        },
+                      ]}
+                    >
+                      <View style={styles.rowBetween}>
+                        <Text
+                          style={[
+                            Typography.small,
+                            { color: palette.accentMint, fontWeight: '700' },
+                          ]}
+                        >
+                          {entry.action}
+                        </Text>
+                        <Text style={[Typography.small, { color: palette.textMuted }]}>
+                          {formatFullDateTime(entry.timestamp)}
+                        </Text>
+                      </View>
+                      <Text style={[Typography.small, { color: palette.textSecondary }]}>
+                        {entry.details}
+                      </Text>
+                    </View>
+                  ))
+                ) : (
+                  <Text style={[Typography.caption, { color: palette.textMuted }]}>
+                    No admin audit events recorded yet.
+                  </Text>
+                )}
+              </Card>
+            </View>
+          ) : null}
+
           {/* 5. SECURE ADMIN LOGOUT FOOTER */}
           <View style={styles.footerActions}>
             <SecondaryButton
