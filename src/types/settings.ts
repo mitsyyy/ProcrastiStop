@@ -11,6 +11,8 @@ export interface UserPreferences {
   defaultDailySessionStartTime: string; // "HH:mm"
   defaultDailyReminderCount: number; // Minimum 3 reminders/day
   theme: ThemeMode;
+  aiCheckpointConfidenceThreshold?: number; // 0.30 - 0.75 (default 0.45)
+  aiMediaPipeThreshold?: number; // 0.18 - 0.60 (default 0.28)
 }
 
 export interface MockUser {
@@ -20,6 +22,15 @@ export interface MockUser {
   initials: string;
   signedInAt: string;
   isDemoAccount: boolean;
+  role?: 'user' | 'admin';
+}
+
+export interface AdminAuditLogEntry {
+  id: string;
+  action: string;
+  details: string;
+  actor: string;
+  timestamp: string;
 }
 
 export interface ScheduledReminderPreview {

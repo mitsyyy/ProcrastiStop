@@ -90,10 +90,12 @@ export default function RootLayout() {
     const settingsState = useSettingsStore.getState();
     const curPath = pathnameRef.current || '';
     if (
+      settingsState.user?.role === 'admin' ||
       !settingsState.permissionOnboardingCompleted ||
       curPath.startsWith('/permissions') ||
       curPath.startsWith('/login') ||
       curPath.startsWith('/register') ||
+      curPath.startsWith('/admin') ||
       curPath.startsWith('/focus/checkpoint')
     ) {
       return;
@@ -201,6 +203,8 @@ export default function RootLayout() {
       await clearStaleLastNotificationResponse();
 
       const settingsState = useSettingsStore.getState();
+      if (settingsState.user?.role === 'admin') return;
+
       const prefs = settingsState.preferences;
       const showToast = settingsState.showToast;
       const focusState = useFocusStore.getState();
@@ -536,6 +540,7 @@ export default function RootLayout() {
         <Stack.Screen name="(auth)/register" />
         <Stack.Screen name="(auth)/permissions" />
         <Stack.Screen name="(tabs)" />
+        <Stack.Screen name="admin/index" options={{ gestureEnabled: false }} />
         <Stack.Screen name="tasks/create" />
         <Stack.Screen name="tasks/[taskId]" />
         <Stack.Screen name="tasks/edit/[taskId]" />

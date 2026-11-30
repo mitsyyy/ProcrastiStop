@@ -74,6 +74,9 @@ export default function IndexGateScreen() {
   }
 
   if (onboardingCompleted && !isPreview) {
+    if (user?.role === 'admin') {
+      return <Redirect href={'/admin' as never} />;
+    }
     return <Redirect href={user ? '/(tabs)/home' : '/(auth)/login'} />;
   }
 

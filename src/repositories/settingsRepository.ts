@@ -19,6 +19,8 @@ const FALLBACK_PREFERENCES: UserPreferences = {
   defaultDailySessionStartTime: '19:00',
   defaultDailyReminderCount: 3,
   theme: 'dark',
+  aiCheckpointConfidenceThreshold: 0.45,
+  aiMediaPipeThreshold: 0.28,
 };
 
 const FALLBACK_BLOCKED_APPS: BlockedAppSettings = {
