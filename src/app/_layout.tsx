@@ -42,6 +42,7 @@ import {
   subscribeToBlockedAppInterceptions,
   subscribeToEmergencyUnblockEvents,
 } from '@/services/native/blockerBridge';
+import { clearPendingAlarmIntent } from '@/services/native/focusExitLock';
 import {
   clearStaleLastNotificationResponse,
   configureNotificationHandler,
@@ -121,18 +122,20 @@ export default function RootLayout() {
     if (taskId) {
       const explicit = tasks.find((t) => t.id === taskId);
       if (!explicit || isTaskClosedOrTerminal(explicit, nowMs) || isTaskPastDue(explicit, nowMs)) {
+        await clearPendingAlarmIntent(taskId, 0);
         return;
       }
 
-      // Version 9 Item #6: If a task was skipped (e.g. at 6:26 PM -> rescheduled to 7:26 PM),
-      // verify now >= nextScheduledStart before launching so reopening at 6:29 PM NEVER pops up!
+      // Guardrail (Fix 1): If a task was skipped and rescheduled into the future, ignore stale trigger
       if (explicit.rescheduledStartAt) {
         const reschedMs = new Date(explicit.rescheduledStartAt).getTime();
         const durMs = getTaskSessionDurationMinutes(explicit, prefs.focusDefaultMinutes) * 60_000;
         if (Number.isNaN(reschedMs) || nowMs < reschedMs || nowMs >= reschedMs + durMs) {
+          await clearPendingAlarmIntent(explicit.id, !Number.isNaN(reschedMs) ? reschedMs : 0);
           return;
         }
       } else if (explicit.status === 'skipped' || explicit.status === 'missed') {
+        await clearPendingAlarmIntent(explicit.id, 0);
         return;
       }
 
@@ -247,6 +250,7 @@ export default function RootLayout() {
           rescheduledStartAt: snoozedIso,
           lastAutoStartedDate: getLocalDateKey(now),
         });
+        await clearPendingAlarmIntent(targetTask.id, snoozedStartMs);
 
         showToast(
           `Snoozed "${targetTask.title}" +30 min — starts at ${formatTimeShort(new Date(snoozedStartMs))} with a fresh 5-min warning.`,
