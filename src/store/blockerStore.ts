@@ -1,6 +1,5 @@
 import { create } from 'zustand';
 
-import { cycleSimulatedPermissionStatus } from '@/features/app-blocker/blockerMeta';
 import { settingsRepository } from '@/repositories/settingsRepository';
 import { blockerBridge } from '@/services/native/blockerBridge';
 import type {
@@ -14,7 +13,7 @@ import type {
 } from '@/types/blocker';
 import type { SessionStatus } from '@/types/focus';
 
-interface DemoBlockedModalState {
+interface ActiveBlockedModalState {
   visible: boolean;
   appName: string;
   packageName: string;
@@ -29,7 +28,7 @@ interface BlockerState {
   runtimeStatus: BlockerRuntimeStatus;
   statusMessage: string;
   loading: boolean;
-  demoBlockedAppModal: DemoBlockedModalState | null;
+  activeBlockedAppModal: ActiveBlockedModalState | null;
 
   hydrateBlocker: () => Promise<void>;
   loadInstalledApps: (force?: boolean) => Promise<InstalledAppInfo[]>;
@@ -42,10 +41,8 @@ interface BlockerState {
   saveSelectedPackages: (packageNames: string[]) => Promise<void>;
   handleEmergencyUnblockedFromNative: () => Promise<void>;
   requestPermission: (kind: BlockerPermissionKind) => Promise<BlockerPermissionStatus>;
-  cyclePermissionDemoState: (kind: BlockerPermissionKind) => Promise<void>;
   syncWithSession: (sessionStatus: SessionStatus | null) => Promise<void>;
   presentRealBlockedAppShield: (packageName: string, appName: string) => void;
-  triggerSimulatedBlockedApp: (packageName?: string, displayName?: string) => Promise<boolean>;
   dismissBlockedAppModal: () => void;
 }
 
@@ -106,7 +103,7 @@ export const useBlockerStore = create<BlockerState>((set, get) => ({
   runtimeStatus: 'inactive',
   statusMessage: 'App blocker ready.',
   loading: false,
-  demoBlockedAppModal: null,
+  activeBlockedAppModal: null,
 
   hydrateBlocker: async () => {
     set({ loading: true, loadingApps: true });
@@ -305,7 +302,7 @@ export const useBlockerStore = create<BlockerState>((set, get) => ({
       settings: next,
       runtimeStatus: 'paused',
       statusMessage: 'Emergency exit used — app blocking paused for this session.',
-      demoBlockedAppModal: null,
+      activeBlockedAppModal: null,
     });
     await settingsRepository.updateBlockedApps(next);
   },
@@ -315,13 +312,6 @@ export const useBlockerStore = create<BlockerState>((set, get) => ({
     const permissions = await blockerBridge.getPermissions();
     set({ permissions });
     return status;
-  },
-
-  cyclePermissionDemoState: async (kind) => {
-    const currentStatus = get().permissions[kind];
-    const nextStatus = cycleSimulatedPermissionStatus(currentStatus);
-    const permissions = await blockerBridge.setSimulatedPermission(kind, nextStatus);
-    set({ permissions });
   },
 
   syncWithSession: async (sessionStatus) => {
@@ -363,7 +353,7 @@ export const useBlockerStore = create<BlockerState>((set, get) => ({
       (appName && appName !== packageName ? appName : '') ||
       packageName;
     set({
-      demoBlockedAppModal: {
+      activeBlockedAppModal: {
         visible: true,
         appName: resolvedName,
         packageName,
@@ -372,26 +362,5 @@ export const useBlockerStore = create<BlockerState>((set, get) => ({
     });
   },
 
-  triggerSimulatedBlockedApp: async (packageName, displayName) => {
-    const selected = get().settings.selectedApps.filter((a) => a.selected);
-    const target = selected[0] ?? {
-      packageName: packageName ?? 'com.instagram.android',
-      displayName: displayName ?? 'Instagram',
-    };
-    const pkg = packageName ?? target.packageName;
-    const name = displayName ?? target.displayName;
-
-    const result = await blockerBridge.simulateAppLaunchAttempt(pkg, name);
-    set({
-      demoBlockedAppModal: {
-        visible: true,
-        appName: name,
-        packageName: pkg,
-        reason: result.reason,
-      },
-    });
-    return result.blocked;
-  },
-
-  dismissBlockedAppModal: () => set({ demoBlockedAppModal: null }),
+  dismissBlockedAppModal: () => set({ activeBlockedAppModal: null }),
 }));

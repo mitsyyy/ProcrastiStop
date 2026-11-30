@@ -34,11 +34,3 @@ export function getPermissionStatusLabel(status: BlockerPermissionStatus): strin
       return 'Unavailable';
   }
 }
-
-export function cycleSimulatedPermissionStatus(
-  current: BlockerPermissionStatus,
-): BlockerPermissionStatus {
-  if (current === 'not_granted') return 'granted';
-  if (current === 'granted') return 'unavailable';
-  return 'not_granted';
-}

@@ -176,22 +176,6 @@ class RealOrFallbackBlockerBridge implements BlockerBridge {
     return FALLBACK_CATALOG_APPS;
   }
 
-  async setSimulatedPermission(
-    kind: BlockerPermissionKind,
-    status: BlockerPermissionStatus,
-  ): Promise<BlockerPermissionsState> {
-    if (this.isNativeModuleAvailable()) {
-      return this.getPermissions();
-    }
-    const current = await this.getPermissions();
-    const next: BlockerPermissionsState = {
-      ...current,
-      [kind]: status,
-    };
-    await writeJsonItem(STORAGE_KEYS.BLOCKER_PERMISSIONS, next);
-    return next;
-  }
-
   async activateBlocker(
     packages: string[],
     allowEmergencyExit = true,
@@ -217,12 +201,11 @@ class RealOrFallbackBlockerBridge implements BlockerBridge {
       this.runtimeStatus = cleanPackages.length > 0 && hasPerms ? 'monitoring' : 'inactive';
       return {
         runtimeStatus: this.runtimeStatus,
-        isSimulated: false,
         message:
           cleanPackages.length === 0
             ? 'Select at least 1 app to block during focus sessions.'
             : hasPerms
-              ? `StayFree Focus Shield active for ${cleanPackages.length} selected app${cleanPackages.length === 1 ? '' : 's'}.`
+              ? `Focus Shield active for ${cleanPackages.length} selected app${cleanPackages.length === 1 ? '' : 's'}.`
               : `Grant Usage Access & Display Over Other Apps to shield ${cleanPackages.length} selected app${cleanPackages.length === 1 ? '' : 's'}.`,
       };
     }
@@ -231,7 +214,6 @@ class RealOrFallbackBlockerBridge implements BlockerBridge {
       this.runtimeStatus = 'unavailable';
       return {
         runtimeStatus: 'unavailable',
-        isSimulated: true,
         message: 'OS app blocking is only supported on Android devices.',
       };
     }
@@ -239,8 +221,7 @@ class RealOrFallbackBlockerBridge implements BlockerBridge {
     this.runtimeStatus = cleanPackages.length > 0 ? 'monitoring' : 'inactive';
     return {
       runtimeStatus: this.runtimeStatus,
-      isSimulated: true,
-      message: `Simulation active for ${cleanPackages.length} selected apps.`,
+      message: `App blocking armed for ${cleanPackages.length} selected app${cleanPackages.length === 1 ? '' : 's'}.`,
     };
   }
 
@@ -269,26 +250,6 @@ class RealOrFallbackBlockerBridge implements BlockerBridge {
     }
     this.runtimeStatus = 'inactive';
     return this.runtimeStatus;
-  }
-
-  async simulateAppLaunchAttempt(
-    packageName: string,
-    displayName: string,
-  ): Promise<{ blocked: boolean; reason: string }> {
-    const isTargeted =
-      this.activePackages.length === 0 || this.activePackages.includes(packageName);
-
-    if (this.runtimeStatus === 'monitoring' && isTargeted) {
-      return {
-        blocked: true,
-        reason: `${displayName} (${packageName}) is on your active focus restriction list.`,
-      };
-    }
-
-    return {
-      blocked: false,
-      reason: `Focus app blocker is currently ${this.runtimeStatus}.`,
-    };
   }
 }
 
