@@ -2,13 +2,12 @@ import { Modal, StyleSheet, Text, View } from 'react-native';
 
 import { Radii, Shadows, Spacing, Typography } from '@/constants/theme';
 import { useAppTheme } from '@/hooks/useAppTheme';
-import { blockerBridge } from '@/services/native/blockerBridge';
 import { formatCountdown } from '@/utils/date';
 import { AppIcon } from '../ui/AppIcon';
 import { PrimaryButton } from '../ui/PrimaryButton';
 import { SecondaryButton } from '../ui/SecondaryButton';
 
-interface SimulatedBlockerModalProps {
+interface BlockedAppShieldModalProps {
   visible: boolean;
   appName: string;
   packageName: string;
@@ -19,7 +18,11 @@ interface SimulatedBlockerModalProps {
   onEmergencyExit?: () => void;
 }
 
-export function SimulatedBlockerModal({
+/**
+ * Fallback in-app Focus Shield shown when a blocked app is intercepted on Android
+ * and Display Over Other Apps permission is not yet granted.
+ */
+export function BlockedAppShieldModal({
   visible,
   appName,
   packageName,
@@ -28,9 +31,8 @@ export function SimulatedBlockerModal({
   allowEmergencyExit,
   onReturnToFocus,
   onEmergencyExit,
-}: SimulatedBlockerModalProps) {
+}: BlockedAppShieldModalProps) {
   const palette = useAppTheme();
-  const isNativeReal = blockerBridge.isNativeModuleAvailable();
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onReturnToFocus}>
@@ -46,22 +48,9 @@ export function SimulatedBlockerModal({
             <AppIcon name="shield" size={36} color={palette.accentMint} />
           </View>
 
-          <View
-            style={[
-              styles.simPill,
-              { backgroundColor: isNativeReal ? palette.sageTint : palette.warningSoft },
-            ]}
-          >
-            <Text
-              style={[
-                Typography.small,
-                {
-                  color: isNativeReal ? palette.accentMint : palette.warningText,
-                  fontWeight: '700',
-                },
-              ]}
-            >
-              {isNativeReal ? 'App Blocked Shield Active' : 'Frontend Simulation Preview'}
+          <View style={[styles.statusPill, { backgroundColor: palette.sageTint }]}>
+            <Text style={[Typography.small, { color: palette.accentMint, fontWeight: '700' }]}>
+              App Blocked Shield Active
             </Text>
           </View>
 
@@ -113,9 +102,8 @@ export function SimulatedBlockerModal({
           </View>
 
           <Text style={[Typography.small, styles.footnote, { color: palette.textMuted }]}>
-            {isNativeReal
-              ? `Restricted package: ${packageName}. Active session blocking stays enforced until your focus timer finishes.`
-              : `Target package: ${packageName}. Real OS-level interception runs automatically on Android APK builds.`}
+            Restricted package: {packageName}. Active session blocking stays enforced until your
+            focus timer finishes.
           </Text>
         </View>
       </View>
@@ -147,7 +135,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginBottom: Spacing.xs,
   },
-  simPill: {
+  statusPill: {
     paddingHorizontal: Spacing.md,
     paddingVertical: 4,
     borderRadius: Radii.full,
