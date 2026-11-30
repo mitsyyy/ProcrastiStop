@@ -248,7 +248,7 @@ export default function FocusCompletedScreen() {
               <AppIcon name="shield" size={18} color={palette.accentMint} />
               <View style={styles.resultCopy}>
                 <Text style={[Typography.small, { color: palette.textMuted }]}>
-                  Pauses & simulated interruptions
+                  Pauses &amp; blocked interruptions
                 </Text>
                 <Text style={[Typography.bodySemiBold, { color: palette.text }]}>
                   {session?.pauseCount ?? 0} pause{session?.pauseCount === 1 ? '' : 's'} ·{' '}

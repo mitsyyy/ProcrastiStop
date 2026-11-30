@@ -16,7 +16,6 @@ import { FOCUS_DURATION_PRESETS } from '@/constants/categories';
 import { Layout, Radii, Spacing, Typography } from '@/constants/theme';
 import { CHECKPOINT_ITEM_OPTIONS } from '@/features/checkpoints/checkpointAnalyzer';
 import { useAppTheme } from '@/hooks/useAppTheme';
-import { blockerBridge } from '@/services/native/blockerBridge';
 import { useBlockerStore } from '@/store/blockerStore';
 import { useFocusStore } from '@/store/focusStore';
 import { useSettingsStore } from '@/store/settingsStore';
@@ -75,7 +74,7 @@ export default function FocusSetupScreen() {
 
   const selectedTask = tasks.find((t) => t.id === selectedTaskId) ?? null;
   const selectedApps = blockerSettings.selectedApps.filter((a) => a.selected);
-  const allMockPermissionsGranted =
+  const allBlockerPermissionsGranted =
     permissions.usageAccess === 'granted' && permissions.overlay === 'granted';
 
   const handleApplyCustomDuration = () => {
@@ -307,13 +306,9 @@ export default function FocusSetupScreen() {
                     ) : null}
                   </View>
                   <Text style={[Typography.small, { color: palette.textMuted, marginTop: 4 }]}>
-                    {blockerBridge.isNativeModuleAvailable()
-                      ? allMockPermissionsGranted
-                        ? 'StayFree Focus Shield ready · Usage Access & Overlay granted'
-                        : 'Enable Usage Access & Overlay in the Focus tab to enforce shield'
-                      : allMockPermissionsGranted
-                        ? 'Simulation preview · Permissions granted'
-                        : 'Simulation preview · Permissions pending'}
+                    {allBlockerPermissionsGranted
+                      ? 'Focus Shield ready · Usage Access & Overlay granted'
+                      : 'Enable Usage Access & Overlay in the Focus tab to enforce shield'}
                   </Text>
                 </View>
                 <ToggleSwitch
