@@ -7,11 +7,13 @@ import {
   cancelScheduledNotificationAsync,
   clearLastNotificationResponseAsync,
   dismissAllNotificationsAsync,
+  dismissNotificationAsync,
   getAllScheduledNotificationsAsync,
   getPermissionsAsync,
   requestPermissionsAsync,
   SchedulableTriggerInputTypes,
   scheduleNotificationAsync,
+  setNotificationCategoryAsync,
   setNotificationChannelAsync,
   setNotificationHandler,
 } from 'expo-notifications';
@@ -23,8 +25,10 @@ import {
   computePreSessionAlertDate,
   DEFAULT_DAILY_SESSION_TIME,
   formatTimeShort,
+  getTaskSessionDurationMinutes,
   isTaskClosedOrTerminal,
   isTaskPastDue,
+  isTaskUnskippable,
   normalizeDailyReminderCount,
 } from '@/features/tasks/antiProcrastinationScheduler';
 import { readJsonItem, STORAGE_KEYS, writeJsonItem } from '@/services/local/storage';
@@ -35,6 +39,12 @@ import { formatDeadlineLabel, getTaskDeadlineState } from '@/utils/date';
 
 export const PROCRASTISTOP_NOTIFICATION_CHANNEL_ID = 'procrastistop-reminders';
 export const PROCRASTISTOP_ALARM_CHANNEL_ID = 'procrastistop-alarms';
+
+export const PRE_SESSION_ACTION_READY = 'PRE_SESSION_READY';
+export const PRE_SESSION_ACTION_SNOOZE = 'PRE_SESSION_SNOOZE';
+export const PRE_SESSION_ACTION_ON_THE_GO = 'PRE_SESSION_ON_THE_GO';
+export const PRE_SESSION_CATEGORY_SKIPPABLE = 'procrastistop_pre_session_skippable';
+export const PRE_SESSION_CATEGORY_UNSKIPPABLE = 'procrastistop_pre_session_unskippable';
 
 export interface NotificationPermissionState {
   status: 'granted' | 'denied' | 'undetermined' | 'unavailable';
@@ -65,7 +75,48 @@ export interface NotificationSyncOptions {
 }
 
 let handlerConfigured = false;
+let categoriesConfigured = false;
 let syncInFlight: Promise<NotificationSyncSummary> | null = null;
+
+export async function ensurePreSessionNotificationCategories(): Promise<void> {
+  if (Platform.OS === 'web' || categoriesConfigured) return;
+  try {
+    await setNotificationCategoryAsync(PRE_SESSION_CATEGORY_SKIPPABLE, [
+      {
+        identifier: PRE_SESSION_ACTION_READY,
+        buttonTitle: 'Ready',
+        options: { opensAppToForeground: true },
+      },
+      {
+        identifier: PRE_SESSION_ACTION_SNOOZE,
+        buttonTitle: 'Snooze',
+        options: { opensAppToForeground: true },
+      },
+      {
+        identifier: PRE_SESSION_ACTION_ON_THE_GO,
+        buttonTitle: 'On-the-Go',
+        options: { opensAppToForeground: true },
+      },
+    ]);
+
+    // Unskippable rule: hide/omit the Snooze button when deadline - now <= sessionDuration + 1 hour
+    await setNotificationCategoryAsync(PRE_SESSION_CATEGORY_UNSKIPPABLE, [
+      {
+        identifier: PRE_SESSION_ACTION_READY,
+        buttonTitle: 'Ready',
+        options: { opensAppToForeground: true },
+      },
+      {
+        identifier: PRE_SESSION_ACTION_ON_THE_GO,
+        buttonTitle: 'On-the-Go',
+        options: { opensAppToForeground: true },
+      },
+    ]);
+    categoriesConfigured = true;
+  } catch {
+    // Non-fatal on platforms without interactive notification categories
+  }
+}
 
 export function configureNotificationHandler(): void {
   if (Platform.OS === 'web' || handlerConfigured) return;
@@ -82,6 +133,7 @@ export function configureNotificationHandler(): void {
 }
 
 export async function ensureAndroidNotificationChannel(): Promise<void> {
+  await ensurePreSessionNotificationCategories();
   if (Platform.OS !== 'android') return;
 
   await setNotificationChannelAsync(PROCRASTISTOP_NOTIFICATION_CHANNEL_ID, {
@@ -219,6 +271,13 @@ export async function sendTestPreSessionWarning(
   taskTitle: string,
   leadMinutes = 5,
   delaySeconds = 5,
+  options?: {
+    taskId?: string | null;
+    isUnskippable?: boolean;
+    scheduledStartMs?: number;
+    deadlineMs?: number | null;
+    sessionDurationMs?: number;
+  },
 ): Promise<LocalNotificationResult> {
   if (Platform.OS === 'web') {
     return {
@@ -243,6 +302,10 @@ export async function sendTestPreSessionWarning(
   }
 
   await ensureAndroidNotificationChannel();
+  const unskippable = Boolean(options?.isUnskippable);
+  const scheduledStartMs =
+    options?.scheduledStartMs ??
+    Date.now() + (Math.max(2, Math.round(delaySeconds)) + leadMinutes * 60) * 1000;
   const id = await scheduleNotificationAsync({
     content: {
       title: `Focus starts in ${leadMinutes} min`,
@@ -250,7 +313,18 @@ export async function sendTestPreSessionWarning(
       sound: 'default',
       priority: AndroidNotificationPriority.MAX,
       interruptionLevel: 'timeSensitive',
-      data: { route: '/focus/setup', kind: 'pre_session' },
+      categoryIdentifier: unskippable
+        ? PRE_SESSION_CATEGORY_UNSKIPPABLE
+        : PRE_SESSION_CATEGORY_SKIPPABLE,
+      data: {
+        route: options?.taskId ? `/focus/setup?taskId=${options.taskId}` : '/focus/setup',
+        kind: 'pre_session',
+        taskId: options?.taskId ?? '',
+        scheduledStartMs: String(scheduledStartMs),
+        deadlineMs: options?.deadlineMs ? String(options.deadlineMs) : '',
+        sessionDurationMs: String(options?.sessionDurationMs ?? 45 * 60_000),
+        isUnskippable: unskippable,
+      },
     },
     trigger: {
       type: SchedulableTriggerInputTypes.DATE,
@@ -410,6 +484,15 @@ export async function scheduleFocusCompletionNotification(
   });
 }
 
+export async function dismissNotificationById(id: string | null | undefined): Promise<void> {
+  if (!id || Platform.OS === 'web') return;
+  try {
+    await dismissNotificationAsync(id);
+  } catch {
+    // Non-fatal
+  }
+}
+
 export async function dismissDeliveredNotifications(): Promise<void> {
   if (Platform.OS === 'web') return;
   try {
@@ -525,6 +608,7 @@ export async function syncScheduledPreSessionAndNudgeNotifications(
       body: string;
       channelId: string;
       useAlarmClock: boolean;
+      categoryIdentifier?: string;
       data: Record<string, string | boolean>;
     }[] = [];
 
@@ -556,6 +640,20 @@ export async function syncScheduledPreSessionAndNudgeNotifications(
         }
 
         // 1. Exact 5-minute (or configured lead time) pre-session warning (strictly R < T_start)
+        //    Keep existing body/design and attach Ready / (Snooze if skippable) / On-the-Go actions
+        const sessionDurationMinutes = getTaskSessionDurationMinutes(
+          task,
+          preferences.focusDefaultMinutes,
+        );
+        const sessionDurationMs = sessionDurationMinutes * 60_000;
+        const deadlineMs = task.deadline ? new Date(task.deadline).getTime() : null;
+        const preSessionUnskippable = isTaskUnskippable(
+          task,
+          preSessionDate.getTime(),
+          sessionDurationMinutes,
+          preferences.focusDefaultMinutes,
+        );
+
         plannedAlerts.push({
           kind: 'pre_session',
           triggerDate: preSessionDate,
@@ -565,10 +663,17 @@ export async function syncScheduledPreSessionAndNudgeNotifications(
           body: `"${task.title}" starts at ${formatTimeShort(nextSession)}. Wrap up distractions now.`,
           channelId: PROCRASTISTOP_NOTIFICATION_CHANNEL_ID,
           useAlarmClock: false,
+          categoryIdentifier: preSessionUnskippable
+            ? PRE_SESSION_CATEGORY_UNSKIPPABLE
+            : PRE_SESSION_CATEGORY_SKIPPABLE,
           data: {
             kind: 'pre_session',
             taskId: task.id,
             route: `/focus/setup?taskId=${task.id}`,
+            scheduledStartMs: String(nextSession.getTime()),
+            deadlineMs: deadlineMs && !Number.isNaN(deadlineMs) ? String(deadlineMs) : '',
+            sessionDurationMs: String(sessionDurationMs),
+            isUnskippable: preSessionUnskippable,
           },
         });
       }
@@ -670,6 +775,7 @@ export async function syncScheduledPreSessionAndNudgeNotifications(
             sound: 'default',
             priority: AndroidNotificationPriority.MAX,
             interruptionLevel: 'timeSensitive',
+            ...(alert.categoryIdentifier ? { categoryIdentifier: alert.categoryIdentifier } : {}),
             data: alert.data,
           },
           trigger: {
