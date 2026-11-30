@@ -35,6 +35,7 @@ import { readJsonItem, writeJsonItem } from '@/services/local/storage';
 import {
   consumePendingBlockedAppEvent,
   subscribeToBlockedAppInterceptions,
+  subscribeToEmergencyUnblockEvents,
 } from '@/services/native/blockerBridge';
 import {
   clearStaleLastNotificationResponse,
@@ -194,15 +195,25 @@ export default function RootLayout() {
     const handleInterception = (pkg: string, appName: string) => {
       const session = useFocusStore.getState().activeSession;
       if (!session || session.status !== 'active') return;
-      useBlockerStore.getState().presentRealBlockedAppShield(pkg, appName);
       void useFocusStore.getState().recordInterruption();
-      if (!(pathnameRef.current || '').startsWith('/focus/active')) {
-        router.replace('/focus/active');
+      // When Display Over Other Apps is granted, the native StayFree WindowManager overlay
+      // shield already covers the blocked app directly; only open the in-app fallback modal
+      // if overlay permission was not granted.
+      const overlayGranted = useBlockerStore.getState().permissions.overlay === 'granted';
+      if (!overlayGranted) {
+        useBlockerStore.getState().presentRealBlockedAppShield(pkg, appName);
+        if (!(pathnameRef.current || '').startsWith('/focus/active')) {
+          router.replace('/focus/active');
+        }
       }
     };
 
     const sub = subscribeToBlockedAppInterceptions((evt) => {
       handleInterception(evt.packageName, evt.appName);
+    });
+
+    const emergencySub = subscribeToEmergencyUnblockEvents(() => {
+      void useBlockerStore.getState().handleEmergencyUnblockedFromNative();
     });
 
     const checkPending = () => {
@@ -216,12 +227,14 @@ export default function RootLayout() {
 
     const appSub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
+        void useBlockerStore.getState().refreshPermissions();
         checkPending();
       }
     });
 
     return () => {
       sub.remove();
+      emergencySub.remove();
       appSub.remove();
     };
   }, [ready]);
