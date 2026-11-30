@@ -190,6 +190,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -200,6 +204,15 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.telecom.TelecomManager
 import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.app.AlarmManagerCompat
 import androidx.core.app.NotificationCompat
 import com.facebook.react.bridge.Arguments
@@ -211,12 +224,411 @@ import java.util.Locale
 import java.util.concurrent.CopyOnWriteArraySet
 
 /**
- * Play-Protect-safe Digital Wellbeing App Blocker engine driven by FocusSessionForegroundService
- * (350ms UsageStatsManager polling + SYSTEM_ALERT_WINDOW shield). Strictly protects system
- * launcher, dialer/emergency calls, Settings, SystemUI, IME keyboards, and ProcrastiStop.
+ * Real StayFree-style full-screen WindowManager TYPE_APPLICATION_OVERLAY Focus Shield.
+ * Renders instantly (< 50ms) directly on top of any restricted app with zero Android 12–15
+ * Background Activity Launch throttling, capturing all touches and hardware Back presses.
+ */
+object FocusNativeBlockOverlay {
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private var overlayView: View? = null
+  private var countdownView: TextView? = null
+  private var windowManagerRef: WindowManager? = null
+  @Volatile var isShowing: Boolean = false
+  @Volatile var shownForPackage: String = ""
+
+  private val countdownRunnable = object : Runnable {
+    override fun run() {
+      if (!isShowing) return
+      if (
+        !FocusSessionForegroundService.isSessionRunning ||
+        FocusSessionForegroundService.isSessionPaused ||
+        !FocusAppBlockerEngine.isBlockingActive
+      ) {
+        dismiss()
+        return
+      }
+      val endMs = FocusAppBlockerEngine.sessionEndTimestampMs
+      val remainingSec = if (endMs > 0L) ((endMs - System.currentTimeMillis()) / 1000L).toInt() else 0
+      if (endMs > 0L && remainingSec <= 0) {
+        dismiss()
+        return
+      }
+      val mins = remainingSec.coerceAtLeast(0) / 60
+      val secs = remainingSec.coerceAtLeast(0) % 60
+      countdownView?.text = String.format(Locale.US, "%02d:%02d", mins, secs)
+      mainHandler.postDelayed(this, 1000L)
+    }
+  }
+
+  private fun dp(context: Context, value: Int): Int =
+    TypedValue.applyDimension(
+      TypedValue.COMPLEX_UNIT_DIP,
+      value.toFloat(),
+      context.resources.displayMetrics
+    ).toInt()
+
+  fun show(
+    context: Context,
+    blockedPackage: String,
+    appLabel: String,
+    scheme: String
+  ) {
+    mainHandler.post {
+      val appCtx = context.applicationContext
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(appCtx)) {
+        return@post
+      }
+      if (isShowing && shownForPackage == blockedPackage && overlayView != null) {
+        return@post
+      }
+
+      dismissInternal()
+
+      val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
+      windowManagerRef = wm
+
+      val goHomeAction = {
+        FocusAppBlockerEngine.onShieldDismissedByUser()
+        dismissInternal()
+        try {
+          val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_HOME)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+          appCtx.startActivity(homeIntent)
+        } catch (_: Throwable) {
+        }
+      }
+
+      val returnToFocusAction = {
+        FocusAppBlockerEngine.onShieldDismissedByUser()
+        dismissInternal()
+        try {
+          val focusUri = Uri.Builder()
+            .scheme(scheme)
+            .authority("focus")
+            .appendPath("active")
+            .build()
+          val focusIntent = Intent(Intent.ACTION_VIEW, focusUri).apply {
+            setPackage(appCtx.packageName)
+            addFlags(
+              Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            )
+          }
+          appCtx.startActivity(focusIntent)
+        } catch (_: Throwable) {
+          goHomeAction()
+        }
+      }
+
+      val root = object : FrameLayout(appCtx) {
+        override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
+          if (event?.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_UP) {
+              goHomeAction()
+            }
+            return true
+          }
+          return super.dispatchKeyEvent(event)
+        }
+      }.apply {
+        setBackgroundColor(Color.parseColor("#F0061612"))
+        isClickable = true
+        isFocusable = true
+        isFocusableInTouchMode = true
+        setPadding(dp(appCtx, 24), dp(appCtx, 32), dp(appCtx, 24), dp(appCtx, 32))
+      }
+
+      val cardBg = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(appCtx, 24).toFloat()
+        setColor(Color.parseColor("#0D2921"))
+        setStroke(dp(appCtx, 1), Color.parseColor("#255A49"))
+      }
+
+      val card = LinearLayout(appCtx).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        background = cardBg
+        setPadding(dp(appCtx, 24), dp(appCtx, 28), dp(appCtx, 24), dp(appCtx, 24))
+      }
+
+      // Badge pill
+      val pillBg = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(appCtx, 999).toFloat()
+        setColor(Color.parseColor("#164235"))
+      }
+      val pillView = TextView(appCtx).apply {
+        text = "FOCUS SHIELD ACTIVE"
+        setTextColor(Color.parseColor("#4ADE80"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        letterSpacing = 0.08f
+        background = pillBg
+        setPadding(dp(appCtx, 14), dp(appCtx, 6), dp(appCtx, 14), dp(appCtx, 6))
+      }
+      card.addView(
+        pillView,
+        LinearLayout.LayoutParams(
+          LinearLayout.LayoutParams.WRAP_CONTENT,
+          LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+          bottomMargin = dp(appCtx, 18)
+        }
+      )
+
+      // Blocked app icon
+      val appIconView = ImageView(appCtx).apply {
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        try {
+          setImageDrawable(appCtx.packageManager.getApplicationIcon(blockedPackage))
+        } catch (_: Throwable) {
+          setImageDrawable(appCtx.applicationInfo.loadIcon(appCtx.packageManager))
+        }
+      }
+      card.addView(
+        appIconView,
+        LinearLayout.LayoutParams(dp(appCtx, 64), dp(appCtx, 64)).apply {
+          bottomMargin = dp(appCtx, 16)
+        }
+      )
+
+      // Title
+      val titleView = TextView(appCtx).apply {
+        text = "\$appLabel is blocked"
+        setTextColor(Color.parseColor("#F3FAF7"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        gravity = Gravity.CENTER
+      }
+      card.addView(
+        titleView,
+        LinearLayout.LayoutParams(
+          LinearLayout.LayoutParams.MATCH_PARENT,
+          LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+          bottomMargin = dp(appCtx, 8)
+        }
+      )
+
+      // Task subtitle
+      val activeTask = FocusAppBlockerEngine.currentTaskTitle.ifEmpty { "your focus session" }
+      val subView = TextView(appCtx).apply {
+        text = "Stay focused on \\"\$activeTask\\". ProcrastiStop blocked \$appLabel until your session ends."
+        setTextColor(Color.parseColor("#9EC0B5"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        gravity = Gravity.CENTER
+        setLineSpacing(dp(appCtx, 2).toFloat(), 1.05f)
+      }
+      card.addView(
+        subView,
+        LinearLayout.LayoutParams(
+          LinearLayout.LayoutParams.MATCH_PARENT,
+          LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+          bottomMargin = dp(appCtx, 20)
+        }
+      )
+
+      // Countdown timer box
+      val timerBoxBg = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(appCtx, 16).toFloat()
+        setColor(Color.parseColor("#071915"))
+        setStroke(dp(appCtx, 1), Color.parseColor("#1D473A"))
+      }
+      val timerBox = LinearLayout(appCtx).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        background = timerBoxBg
+        setPadding(dp(appCtx, 16), dp(appCtx, 14), dp(appCtx, 16), dp(appCtx, 14))
+      }
+      val timerCaption = TextView(appCtx).apply {
+        text = "REMAINING FOCUS TIME"
+        setTextColor(Color.parseColor("#7CA396"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        letterSpacing = 0.08f
+        gravity = Gravity.CENTER
+      }
+      val endMs = FocusAppBlockerEngine.sessionEndTimestampMs
+      val initRem = if (endMs > 0L) ((endMs - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(0) else 0
+      val timerValue = TextView(appCtx).apply {
+        text = String.format(Locale.US, "%02d:%02d", initRem / 60, initRem % 60)
+        setTextColor(Color.parseColor("#4ADE80"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        gravity = Gravity.CENTER
+      }
+      countdownView = timerValue
+      timerBox.addView(timerCaption)
+      timerBox.addView(timerValue)
+      card.addView(
+        timerBox,
+        LinearLayout.LayoutParams(
+          LinearLayout.LayoutParams.MATCH_PARENT,
+          LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+          bottomMargin = dp(appCtx, 20)
+        }
+      )
+
+      // Primary button: Back to Focus Session
+      val primaryBg = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(appCtx, 14).toFloat()
+        setColor(Color.parseColor("#2EAC73"))
+      }
+      val primaryBtn = TextView(appCtx).apply {
+        text = "Back to Focus Session"
+        setTextColor(Color.parseColor("#052016"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        gravity = Gravity.CENTER
+        background = primaryBg
+        setPadding(dp(appCtx, 16), dp(appCtx, 14), dp(appCtx, 16), dp(appCtx, 14))
+        setOnClickListener { returnToFocusAction() }
+      }
+      card.addView(
+        primaryBtn,
+        LinearLayout.LayoutParams(
+          LinearLayout.LayoutParams.MATCH_PARENT,
+          LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+          bottomMargin = dp(appCtx, 10)
+        }
+      )
+
+      // Secondary button: Go to Home Screen (StayFree-style)
+      val secondaryBg = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(appCtx, 14).toFloat()
+        setColor(Color.parseColor("#13362B"))
+        setStroke(dp(appCtx, 1), Color.parseColor("#2A5E4D"))
+      }
+      val secondaryBtn = TextView(appCtx).apply {
+        text = "Close App (Go Home)"
+        setTextColor(Color.parseColor("#D8EFE7"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        gravity = Gravity.CENTER
+        background = secondaryBg
+        setPadding(dp(appCtx, 16), dp(appCtx, 13), dp(appCtx, 16), dp(appCtx, 13))
+        setOnClickListener { goHomeAction() }
+      }
+      card.addView(
+        secondaryBtn,
+        LinearLayout.LayoutParams(
+          LinearLayout.LayoutParams.MATCH_PARENT,
+          LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+      )
+
+      // Optional Emergency Unblock when user enabled allowEmergencyExit
+      if (FocusAppBlockerEngine.allowEmergencyExit) {
+        val emergencyBtn = TextView(appCtx).apply {
+          text = "Emergency Exit (Pause App Blocking)"
+          setTextColor(Color.parseColor("#FCA5A5"))
+          setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+          typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+          gravity = Gravity.CENTER
+          setPadding(dp(appCtx, 12), dp(appCtx, 14), dp(appCtx, 12), dp(appCtx, 6))
+          setOnClickListener {
+            FocusAppBlockerEngine.triggerEmergencyUnblock()
+            dismissInternal()
+          }
+        }
+        card.addView(
+          emergencyBtn,
+          LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+          )
+        )
+      }
+
+      val maxCardPx = dp(appCtx, 390)
+      val screenW = appCtx.resources.displayMetrics.widthPixels - dp(appCtx, 48)
+      val cardW = screenW.coerceAtMost(maxCardPx).coerceAtLeast(dp(appCtx, 260))
+      root.addView(
+        card,
+        FrameLayout.LayoutParams(cardW, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+      )
+
+      @Suppress("DEPRECATION")
+      val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+      } else {
+        WindowManager.LayoutParams.TYPE_PHONE
+      }
+
+      val params = WindowManager.LayoutParams(
+        WindowManager.LayoutParams.MATCH_PARENT,
+        WindowManager.LayoutParams.MATCH_PARENT,
+        overlayType,
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+          WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+          WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM,
+        PixelFormat.TRANSLUCENT
+      ).apply {
+        gravity = Gravity.CENTER
+      }
+
+      try {
+        wm.addView(root, params)
+        root.requestFocus()
+        overlayView = root
+        shownForPackage = blockedPackage
+        isShowing = true
+        mainHandler.removeCallbacks(countdownRunnable)
+        mainHandler.postDelayed(countdownRunnable, 1000L)
+      } catch (t: Throwable) {
+        Log.e("FocusNativeOverlay", "Unable to show TYPE_APPLICATION_OVERLAY shield: \${t.message}")
+      }
+    }
+  }
+
+  fun dismiss() {
+    mainHandler.post {
+      dismissInternal()
+    }
+  }
+
+  private fun dismissInternal() {
+    mainHandler.removeCallbacks(countdownRunnable)
+    val view = overlayView
+    overlayView = null
+    countdownView = null
+    isShowing = false
+    shownForPackage = ""
+    if (view != null) {
+      try {
+        windowManagerRef?.removeViewImmediate(view)
+      } catch (_: Throwable) {
+        try {
+          windowManagerRef?.removeView(view)
+        } catch (_: Throwable) {
+        }
+      }
+    }
+  }
+}
+
+/**
+ * StayFree-inspired Play-Protect-safe App Blocker engine driven by FocusSessionForegroundService
+ * (250ms UsageStatsManager polling + instant WindowManager TYPE_APPLICATION_OVERLAY Focus Shield).
+ * Strictly protects system launcher, dialer/emergency calls, Settings, SystemUI, IME keyboards,
+ * and ProcrastiStop itself.
  */
 object FocusAppBlockerEngine {
   @Volatile var isBlockingActive: Boolean = false
+  @Volatile var allowEmergencyExit: Boolean = true
+  @Volatile var currentTaskTitle: String = "Focus Session"
+  @Volatile var sessionEndTimestampMs: Long = 0L
   val blockedPackages = CopyOnWriteArraySet<String>()
 
   @Volatile var reactContextRef: ReactApplicationContext? = null
@@ -227,6 +639,7 @@ object FocusAppBlockerEngine {
   @Volatile private var lastInterceptedPkg: String = ""
   @Volatile private var lastInterceptedElapsedMs: Long = 0L
   @Volatile private var lastKnownForegroundPkg: String = ""
+  @Volatile private var lastShieldDismissedWallMs: Long = 0L
 
   private val KNOWN_APP_LABELS = mapOf(
     "com.instagram.android" to "Instagram",
@@ -244,7 +657,11 @@ object FocusAppBlockerEngine {
     "com.pinterest" to "Pinterest",
     "com.threads.android" to "Threads",
     "com.barinsta.android" to "Threads",
-    "com.spotify.music" to "Spotify"
+    "com.spotify.music" to "Spotify",
+    "com.android.chrome" to "Google Chrome",
+    "com.brave.browser" to "Brave",
+    "com.shopee.ph" to "Shopee",
+    "com.xunmeng.pinduoduo" to "Pinduoduo"
   )
 
   private val STATIC_PROTECTED_PACKAGES = setOf(
@@ -283,12 +700,29 @@ object FocusAppBlockerEngine {
         )
       }
       mode == AppOpsManager.MODE_ALLOWED
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
       false
     }
   }
 
-  fun updateBlockedPackages(packages: Collection<String>, active: Boolean) {
+  fun isUsageAccessRestrictedByOS(context: Context): Boolean {
+    if (hasUsageStatsPermission(context)) return false
+    if (Build.VERSION.SDK_INT < 35) return false
+    return try {
+      val ecm = context.getSystemService("ecm_enhanced_confirmation") ?: return false
+      val method = ecm.javaClass.getMethod("isRestricted", String::class.java, String::class.java)
+      (method.invoke(ecm, context.packageName, AppOpsManager.OPSTR_GET_USAGE_STATS) as? Boolean) == true
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  fun updateBlockedPackages(
+    packages: Collection<String>,
+    active: Boolean,
+    emergencyAllowed: Boolean = allowEmergencyExit
+  ) {
+    allowEmergencyExit = emergencyAllowed
     blockedPackages.clear()
     for (pkg in packages) {
       val clean = pkg.trim()
@@ -299,6 +733,7 @@ object FocusAppBlockerEngine {
     isBlockingActive = active && blockedPackages.isNotEmpty()
     if (!isBlockingActive) {
       lastKnownForegroundPkg = ""
+      FocusNativeBlockOverlay.dismiss()
     }
   }
 
@@ -306,56 +741,75 @@ object FocusAppBlockerEngine {
     isBlockingActive = false
     blockedPackages.clear()
     lastKnownForegroundPkg = ""
+    FocusNativeBlockOverlay.dismiss()
   }
 
-  private fun isProtectedPackage(context: Context, pkg: String): Boolean {
+  fun onShieldDismissedByUser() {
+    lastKnownForegroundPkg = ""
+    lastInterceptedPkg = ""
+    lastInterceptedElapsedMs = 0L
+    lastShieldDismissedWallMs = System.currentTimeMillis()
+  }
+
+  fun triggerEmergencyUnblock() {
+    isBlockingActive = false
+    lastKnownForegroundPkg = ""
+    val rc = reactContextRef
+    if (rc != null && rc.hasActiveReactInstance()) {
+      try {
+        rc.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+          .emit("FocusAppEmergencyUnblockedEvent", null)
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  fun isProtectedPackage(context: Context, pkg: String): Boolean {
     if (pkg.isEmpty() || pkg == context.packageName) return true
     if (STATIC_PROTECTED_PACKAGES.contains(pkg)) return true
     if (pkg.contains(" emergency", ignoreCase = true) || pkg.endsWith(".emergency")) return true
     if (pkg.contains("incallui", ignoreCase = true)) return true
 
     try {
-      // Never block default Home launcher
       val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
       val homeResolve = context.packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
       val launcherPkg = homeResolve?.activityInfo?.packageName
       if (!launcherPkg.isNullOrEmpty() && launcherPkg == pkg) return true
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
     }
 
     try {
-      // Never block default phone dialer
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
         val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
         val dialerPkg = telecom?.defaultDialerPackage
         if (!dialerPkg.isNullOrEmpty() && dialerPkg == pkg) return true
       }
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
     }
 
     try {
-      // Never block active soft keyboard / IME
       val defaultIme = Settings.Secure.getString(
         context.contentResolver,
         Settings.Secure.DEFAULT_INPUT_METHOD
       )
       if (!defaultIme.isNullOrEmpty() && defaultIme.startsWith("\$pkg/")) return true
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
     }
 
     return false
   }
 
   private fun resolveFriendlyAppName(context: Context, pkg: String): String {
-    KNOWN_APP_LABELS[pkg]?.let { return it }
     return try {
       val appInfo = context.packageManager.getApplicationInfo(pkg, 0)
       context.packageManager.getApplicationLabel(appInfo).toString()
-    } catch (_: Exception) {
-      val tail = pkg.substringAfterLast('.').replaceFirstChar {
-        if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString()
+    } catch (_: Throwable) {
+      KNOWN_APP_LABELS[pkg] ?: run {
+        val tail = pkg.substringAfterLast('.').replaceFirstChar {
+          if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString()
+        }
+        tail.ifEmpty { pkg }
       }
-      tail.ifEmpty { pkg }
     }
   }
 
@@ -366,6 +820,9 @@ object FocusAppBlockerEngine {
       !FocusSessionForegroundService.isSessionRunning ||
       FocusSessionForegroundService.isSessionPaused
     ) {
+      if (FocusNativeBlockOverlay.isShowing) {
+        FocusNativeBlockOverlay.dismiss()
+      }
       return
     }
     if (!hasUsageStatsPermission(context)) return
@@ -373,7 +830,8 @@ object FocusAppBlockerEngine {
     try {
       val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return
       val now = System.currentTimeMillis()
-      val events = usm.queryEvents(now - 10_000L, now)
+      val queryStart = (now - 15_000L).coerceAtLeast(lastShieldDismissedWallMs)
+      val events = usm.queryEvents(queryStart, now)
       val event = UsageEvents.Event()
       var latestResumedPkg: String? = null
       var latestTimestamp = 0L
@@ -391,12 +849,12 @@ object FocusAppBlockerEngine {
 
       if (!latestResumedPkg.isNullOrEmpty()) {
         lastKnownForegroundPkg = latestResumedPkg
-      } else if (lastKnownForegroundPkg.isEmpty()) {
+      } else if (lastKnownForegroundPkg.isEmpty() && now - lastShieldDismissedWallMs > 2_500L) {
         val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - 120_000L, now)
         val recentStat = stats
-          ?.filter { !it.packageName.isNullOrEmpty() && it.lastTimeUsed > 0L }
+          ?.filter { !it.packageName.isNullOrEmpty() && it.lastTimeUsed > lastShieldDismissedWallMs }
           ?.maxByOrNull { it.lastTimeUsed }
-        if (recentStat != null && now - recentStat.lastTimeUsed <= 15_000L) {
+        if (recentStat != null && now - recentStat.lastTimeUsed <= 12_000L) {
           lastKnownForegroundPkg = recentStat.packageName
         }
       }
@@ -405,7 +863,7 @@ object FocusAppBlockerEngine {
       if (candidate.isNotEmpty()) {
         interceptIfBlocked(context, candidate, scheme)
       }
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
       Log.w("FocusAppBlocker", "UsageStats poll skipped: \${e.message}")
     }
   }
@@ -419,31 +877,37 @@ object FocusAppBlockerEngine {
       return
     }
     if (isProtectedPackage(context, foregroundPkg)) {
-      if (foregroundPkg == context.packageName) {
-        lastKnownForegroundPkg = foregroundPkg
+      if (FocusNativeBlockOverlay.isShowing) {
+        FocusNativeBlockOverlay.dismiss()
       }
       return
     }
     if (!blockedPackages.contains(foregroundPkg)) {
+      if (FocusNativeBlockOverlay.isShowing) {
+        FocusNativeBlockOverlay.dismiss()
+      }
+      return
+    }
+
+    // If StayFree overlay shield is already visibly blocking this exact package, keep holding it
+    if (FocusNativeBlockOverlay.isShowing && FocusNativeBlockOverlay.shownForPackage == foregroundPkg) {
       return
     }
 
     val nowElapsed = SystemClock.elapsedRealtime()
-    if (foregroundPkg == lastInterceptedPkg && nowElapsed - lastInterceptedElapsedMs < 850L) {
+    if (foregroundPkg == lastInterceptedPkg && nowElapsed - lastInterceptedElapsedMs < 600L) {
       return
     }
     lastInterceptedPkg = foregroundPkg
     lastInterceptedElapsedMs = nowElapsed
-    lastKnownForegroundPkg = context.packageName
 
     val appLabel = resolveFriendlyAppName(context, foregroundPkg)
-
     val nowWall = System.currentTimeMillis()
     pendingBlockedPackage = foregroundPkg
     pendingBlockedAppName = appLabel
     pendingBlockedTimestampMs = nowWall
 
-    // Emit immediate JS event so ActiveFocusScreen shows the App Blocked Shield
+    // Emit JS interruption event
     val rc = reactContextRef
     if (rc != null && rc.hasActiveReactInstance()) {
       try {
@@ -454,11 +918,19 @@ object FocusAppBlockerEngine {
         }
         rc.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
           .emit("FocusAppBlockedEvent", payload)
-      } catch (_: Exception) {
+      } catch (_: Throwable) {
       }
     }
 
-    // Immediately bring ProcrastiStop's App Blocked Shield over the restricted app
+    // 1. Primary StayFree Mechanism: Instant TYPE_APPLICATION_OVERLAY full-screen Focus Shield!
+    val canOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+    if (canOverlay) {
+      FocusNativeBlockOverlay.show(context, foregroundPkg, appLabel, scheme)
+      return
+    }
+
+    // 2. Fallback when Display Over Other Apps is not yet granted: bring ProcrastiStop Activity up
+    lastKnownForegroundPkg = context.packageName
     val shieldUri = Uri.Builder()
       .scheme(scheme)
       .authority("focus")
@@ -481,8 +953,8 @@ object FocusAppBlockerEngine {
     Handler(Looper.getMainLooper()).post {
       try {
         context.startActivity(shieldIntent)
-      } catch (e: Exception) {
-        Log.w("FocusAppBlocker", "Overlay shield startActivity failed: \${e.message}")
+      } catch (e: Throwable) {
+        Log.w("FocusAppBlocker", "Fallback shield startActivity failed: \${e.message}")
       }
     }
   }
@@ -491,7 +963,7 @@ object FocusAppBlockerEngine {
 /**
  * Foreground service that:
  * 1) Displays a persistent silent live-updating countdown timer notification.
- * 2) Polls UsageStatsManager every 350ms while active to enforce real App Blocking.
+ * 2) Polls UsageStatsManager every 250ms while active to enforce instant StayFree-style App Blocking.
  * 3) Auto-ends abandoned sessions as Skipped after 5 consecutive minutes away.
  * 4) Detects swipe-kill via onTaskRemoved(), marking Skipped (+1h) or Missed (past due).
  */
@@ -506,7 +978,7 @@ class FocusSessionForegroundService : Service() {
     const val SKIP_NOTICE_ID = 4109
     const val PREFS_NAME = "procrastistop_swipe_kill_prefs"
     const val AWAY_TIMEOUT_MS = 5L * 60L * 1000L
-    const val BLOCKER_POLL_INTERVAL_MS = 350L
+    const val BLOCKER_POLL_INTERVAL_MS = 250L
 
     const val ACTION_START = "com.procrastistop.action.START_TIMER"
     const val ACTION_PAUSE = "com.procrastistop.action.PAUSE_TIMER"
@@ -524,6 +996,7 @@ class FocusSessionForegroundService : Service() {
     const val EXTRA_DEADLINE_MS = "deadlineMs"
     const val EXTRA_BLOCKED_PACKAGES = "blockedPackages"
     const val EXTRA_BLOCKER_ACTIVE = "blockerActive"
+    const val EXTRA_ALLOW_EMERGENCY_EXIT = "allowEmergencyExit"
   }
 
   private val handler = Handler(Looper.getMainLooper())
@@ -583,7 +1056,14 @@ class FocusSessionForegroundService : Service() {
         plannedSeconds = intent.getIntExtra(EXTRA_PLANNED_SECONDS, 2700).coerceAtLeast(60)
         deadlineMs = intent.getLongExtra(EXTRA_DEADLINE_MS, 0L)
         val initialBlocked = intent.getStringArrayListExtra(EXTRA_BLOCKED_PACKAGES) ?: arrayListOf()
-        FocusAppBlockerEngine.updateBlockedPackages(initialBlocked, initialBlocked.isNotEmpty())
+        val emergencyExitAllowed = intent.getBooleanExtra(EXTRA_ALLOW_EMERGENCY_EXIT, true)
+        FocusAppBlockerEngine.currentTaskTitle = taskTitle
+        FocusAppBlockerEngine.sessionEndTimestampMs = endTimestampMs
+        FocusAppBlockerEngine.updateBlockedPackages(
+          initialBlocked,
+          initialBlocked.isNotEmpty(),
+          emergencyExitAllowed
+        )
         FocusExitLockController.releaseLock(applicationContext)
 
         isTrackingActive = true
@@ -613,6 +1093,7 @@ class FocusSessionForegroundService : Service() {
           isPaused = true
           isSessionPaused = true
           awaySinceMs = 0L
+          FocusNativeBlockOverlay.dismiss()
           pausedRemainingSeconds = intent.getIntExtra(EXTRA_REMAINING_SECONDS, 0).coerceAtLeast(0)
           handler.removeCallbacks(tickRunnable)
           handler.removeCallbacks(blockerPollRunnable)
@@ -624,7 +1105,11 @@ class FocusSessionForegroundService : Service() {
       ACTION_UPDATE_BLOCKER -> {
         val pkgs = intent.getStringArrayListExtra(EXTRA_BLOCKED_PACKAGES) ?: arrayListOf()
         val active = intent.getBooleanExtra(EXTRA_BLOCKER_ACTIVE, false)
-        FocusAppBlockerEngine.updateBlockedPackages(pkgs, active)
+        val emergencyAllowed = intent.getBooleanExtra(
+          EXTRA_ALLOW_EMERGENCY_EXIT,
+          FocusAppBlockerEngine.allowEmergencyExit
+        )
+        FocusAppBlockerEngine.updateBlockedPackages(pkgs, active, emergencyAllowed)
       }
 
       ACTION_APP_BACKGROUNDED -> {
@@ -635,6 +1120,7 @@ class FocusSessionForegroundService : Service() {
 
       ACTION_APP_FOREGROUNDED -> {
         awaySinceMs = 0L
+        FocusNativeBlockOverlay.dismiss()
       }
 
       ACTION_STOP -> {
@@ -2075,6 +2561,14 @@ function buildKotlinNativeModulesSource(packageName, scheme) {
 import android.app.Activity
 import android.app.AlarmManager
 import android.app.Application
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.graphics.Canvas
+import android.util.Base64
+import java.io.ByteArrayOutputStream
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
@@ -2307,7 +2801,10 @@ class FocusExitLockModule(
 }
 
 /**
- * Real Android App Blocker native module (UsageStatsManager + Overlay bridge).
+ * Real StayFree-inspired Android App Blocker native module:
+ * - Queries all launchable installed apps & real icons via <queries> LAUNCHER intent
+ * - Unlocks Android 13–15 "Controlled by Restricted Setting" via direct App Info bridge
+ * - Syncs UsageStatsManager + TYPE_APPLICATION_OVERLAY Focus Shield state
  */
 class FocusAppBlockerModule(
   private val reactContext: ReactApplicationContext
