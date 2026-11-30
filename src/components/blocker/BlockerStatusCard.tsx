@@ -4,28 +4,36 @@ import { Radii, Spacing, Typography } from '@/constants/theme';
 import { getPermissionStatusLabel } from '@/features/app-blocker/blockerMeta';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import { blockerBridge } from '@/services/native/blockerBridge';
-import type { BlockerPermissionStatus } from '@/types/blocker';
+import type { BlockerPermissionKind, BlockerPermissionStatus } from '@/types/blocker';
 import { AppIcon } from '../ui/AppIcon';
 
 interface BlockerStatusCardProps {
+  kind?: BlockerPermissionKind;
   title: string;
   description: string;
   settingPath: string;
   status: BlockerPermissionStatus;
+  usageAccessRestricted?: boolean;
   onRequest?: () => void;
+  onOpenAppInfo?: () => void;
   onCycleDemoState?: () => void;
 }
 
 export function BlockerStatusCard({
+  kind,
   title,
   description,
   settingPath,
   status,
+  usageAccessRestricted = false,
   onRequest,
+  onOpenAppInfo,
   onCycleDemoState,
 }: BlockerStatusCardProps) {
   const palette = useAppTheme();
   const isNativeReal = blockerBridge.isNativeModuleAvailable();
+  const showRestrictedUnlockGuide =
+    isNativeReal && kind === 'usageAccess' && status === 'not_granted';
 
   const statusColors =
     status === 'granted'
@@ -60,6 +68,45 @@ export function BlockerStatusCard({
 
       <Text style={[Typography.small, { color: palette.textMuted }]}>{settingPath}</Text>
 
+      {showRestrictedUnlockGuide ? (
+        <View
+          style={[
+            styles.restrictedBox,
+            {
+              backgroundColor: usageAccessRestricted ? palette.dangerSoft : palette.warningSoft,
+              borderColor: usageAccessRestricted ? palette.danger : palette.warning,
+            },
+          ]}
+        >
+          <View style={styles.restrictedHeader}>
+            <AppIcon
+              name="lock"
+              size={14}
+              color={usageAccessRestricted ? palette.dangerText : palette.warningText}
+            />
+            <Text
+              style={[
+                Typography.small,
+                {
+                  color: usageAccessRestricted ? palette.dangerText : palette.warningText,
+                  fontWeight: '700',
+                  flex: 1,
+                },
+              ]}
+            >
+              Seeing &ldquo;App was denied access / Controlled by Restricted Setting&rdquo;?
+            </Text>
+          </View>
+          <Text style={[Typography.small, styles.restrictedSteps, { color: palette.textSecondary }]}>
+            1. Tap <Text style={styles.boldInline}>Enable Usage Access</Text> first (if Android blocks it, close that popup).{'\n'}
+            2. Tap <Text style={styles.boldInline}>Unlock in App Info (⋮)</Text> → tap the top-right{' '}
+            <Text style={styles.boldInline}>⋮ menu</Text> →{' '}
+            <Text style={styles.boldInline}>Allow restricted settings</Text>.{'\n'}
+            3. Tap <Text style={styles.boldInline}>Enable Usage Access</Text> again to turn the switch ON.
+          </Text>
+        </View>
+      ) : null}
+
       <View style={styles.actions}>
         {status === 'not_granted' && onRequest ? (
           <Pressable
@@ -67,7 +114,29 @@ export function BlockerStatusCard({
             style={[styles.actionBtn, { backgroundColor: palette.sageTint }]}
           >
             <Text style={[Typography.small, { color: palette.accentMint, fontWeight: '700' }]}>
-              {isNativeReal ? 'Grant in Android Settings' : 'Simulate Grant'}
+              {isNativeReal
+                ? kind === 'usageAccess'
+                  ? '1. Enable Usage Access'
+                  : 'Grant in Android Settings'
+                : 'Simulate Grant'}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {showRestrictedUnlockGuide && onOpenAppInfo ? (
+          <Pressable
+            onPress={onOpenAppInfo}
+            style={[
+              styles.actionBtn,
+              {
+                backgroundColor: palette.surfaceMuted,
+                borderWidth: 1,
+                borderColor: palette.accentMint,
+              },
+            ]}
+          >
+            <Text style={[Typography.small, { color: palette.text, fontWeight: '700' }]}>
+              2. Unlock in App Info (⋮)
             </Text>
           </Pressable>
         ) : null}
@@ -119,6 +188,24 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     borderRadius: Radii.full,
   },
+  restrictedBox: {
+    borderRadius: Radii.md,
+    borderWidth: 1,
+    padding: Spacing.md,
+    gap: 6,
+    marginTop: 2,
+  },
+  restrictedHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  restrictedSteps: {
+    lineHeight: 18,
+  },
+  boldInline: {
+    fontWeight: '700',
+  },
   actions: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -127,7 +214,7 @@ const styles = StyleSheet.create({
   },
   actionBtn: {
     paddingHorizontal: Spacing.md,
-    paddingVertical: Spacing.sm,
+    paddingVertical: Spacing.sm + 1,
     borderRadius: Radii.sm,
   },
 });

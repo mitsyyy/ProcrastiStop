@@ -1,8 +1,8 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { useAppTheme } from '@/hooks/useAppTheme';
-import type { BlockedAppItem } from '@/types/blocker';
+import type { AppBlockerCategory, BlockedAppItem } from '@/types/blocker';
 import { ToggleSwitch } from '../ui/ToggleSwitch';
 
 interface AppSelectionItemProps {
@@ -12,13 +12,15 @@ interface AppSelectionItemProps {
   isLast?: boolean;
 }
 
-const APP_BADGE_COLORS: Record<string, string> = {
-  'com.instagram.android': '#c13584',
-  'com.facebook.katana': '#1877f2',
-  'com.zhiliaoapp.musically': '#1f1f1f',
-  'com.google.android.youtube': '#cd4c45',
-  'com.twitter.android': '#222222',
-  'com.discord': '#5865f2',
+const CATEGORY_LABELS: Record<AppBlockerCategory, string> = {
+  social: 'Social Media',
+  video: 'Video & Media',
+  games: 'Games',
+  browsers: 'Browsers',
+  shopping: 'Shopping',
+  messaging: 'Messaging',
+  productivity: 'Productivity',
+  other: 'App',
 };
 
 export function AppSelectionItem({
@@ -28,7 +30,7 @@ export function AppSelectionItem({
   isLast = false,
 }: AppSelectionItemProps) {
   const palette = useAppTheme();
-  const tileBg = APP_BADGE_COLORS[item.packageName] ?? palette.primary;
+  const categoryLabel = item.category ? CATEGORY_LABELS[item.category] : null;
 
   return (
     <Pressable
@@ -42,14 +44,20 @@ export function AppSelectionItem({
         disabled && styles.disabled,
       ]}
     >
-      <View style={[styles.appTile, { backgroundColor: tileBg }]}>
-        <Text style={styles.tileText}>{item.displayName.slice(0, 2).toUpperCase()}</Text>
-      </View>
+      {item.iconUri ? (
+        <Image source={{ uri: item.iconUri }} style={styles.appIcon} />
+      ) : (
+        <View style={[styles.appTile, { backgroundColor: palette.primary }]}>
+          <Text style={styles.tileText}>{item.displayName.slice(0, 2).toUpperCase()}</Text>
+        </View>
+      )}
 
       <View style={styles.copy}>
-        <Text style={[Typography.bodySemiBold, { color: palette.text }]}>{item.displayName}</Text>
+        <Text style={[Typography.bodySemiBold, { color: palette.text }]} numberOfLines={1}>
+          {item.displayName}
+        </Text>
         <Text style={[Typography.small, { color: palette.textMuted }]} numberOfLines={1}>
-          {item.packageName}
+          {categoryLabel ? `${categoryLabel} · ${item.packageName}` : item.packageName}
         </Text>
       </View>
 
@@ -72,6 +80,11 @@ const styles = StyleSheet.create({
   },
   disabled: {
     opacity: 0.5,
+  },
+  appIcon: {
+    width: 38,
+    height: 38,
+    borderRadius: Radii.sm + 2,
   },
   appTile: {
     width: 38,
