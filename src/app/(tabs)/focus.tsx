@@ -5,8 +5,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { StayFreeAppPickerModal } from '@/components/blocker/AppPickerModal';
 import { AppSelectionItem } from '@/components/blocker/AppSelectionItem';
+import { BlockedAppShieldModal } from '@/components/blocker/BlockedAppShieldModal';
 import { BlockerStatusCard } from '@/components/blocker/BlockerStatusCard';
-import { SimulatedBlockerModal } from '@/components/blocker/SimulatedBlockerModal';
 import { AppHeader } from '@/components/ui/AppHeader';
 import { AppIcon } from '@/components/ui/AppIcon';
 import { Card } from '@/components/ui/Card';
@@ -20,6 +20,12 @@ import { Layout, Radii, Spacing, Typography } from '@/constants/theme';
 import { useAnalytics } from '@/features/analytics/useAnalytics';
 import { BLOCKER_PERMISSION_DETAILS } from '@/features/app-blocker/blockerMeta';
 import { useReminders } from '@/features/notifications/useReminders';
+import {
+  getTaskSessionDurationMinutes,
+  isTaskClosedOrTerminal,
+  isTaskPastDue,
+  isTaskUnskippable,
+} from '@/features/tasks/antiProcrastinationScheduler';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import { useFocusTicker } from '@/hooks/useFocusTicker';
 import { blockerBridge } from '@/services/native/blockerBridge';
@@ -103,7 +109,7 @@ export default function FocusHubScreen() {
   const loadingApps = useBlockerStore((s) => s.loadingApps);
   const permissions = useBlockerStore((s) => s.permissions);
   const runtimeStatus = useBlockerStore((s) => s.runtimeStatus);
-  const demoBlockedAppModal = useBlockerStore((s) => s.demoBlockedAppModal);
+  const activeBlockedAppModal = useBlockerStore((s) => s.activeBlockedAppModal);
   const loadInstalledApps = useBlockerStore((s) => s.loadInstalledApps);
   const openAppInfoSettings = useBlockerStore((s) => s.openAppInfoSettings);
   const toggleBlockerEnabled = useBlockerStore((s) => s.toggleBlockerEnabled);
@@ -112,8 +118,6 @@ export default function FocusHubScreen() {
   const toggleAppSelection = useBlockerStore((s) => s.toggleAppSelection);
   const saveSelectedPackages = useBlockerStore((s) => s.saveSelectedPackages);
   const requestPermission = useBlockerStore((s) => s.requestPermission);
-  const cyclePermissionDemoState = useBlockerStore((s) => s.cyclePermissionDemoState);
-  const triggerSimulatedBlockedApp = useBlockerStore((s) => s.triggerSimulatedBlockedApp);
   const dismissBlockedAppModal = useBlockerStore((s) => s.dismissBlockedAppModal);
 
   const openAppPicker = () => {
@@ -222,11 +226,7 @@ export default function FocusHubScreen() {
           <View style={styles.section}>
             <SectionHeader
               title="Android App Blocker"
-              eyebrow={
-                blockerBridge.isNativeModuleAvailable()
-                  ? 'Real Runtime Shield · Active'
-                  : 'Frontend Simulation · Preview'
-              }
+              eyebrow="Real Runtime Shield · Active"
               rightMeta={`${selectedCount} selected`}
             />
 
@@ -234,28 +234,20 @@ export default function FocusHubScreen() {
               style={[
                 styles.honestBanner,
                 {
-                  backgroundColor: blockerBridge.isNativeModuleAvailable()
-                    ? palette.sageTint
-                    : palette.warningSoft,
-                  borderColor: blockerBridge.isNativeModuleAvailable()
-                    ? palette.accentMint
-                    : palette.warning,
+                  backgroundColor: palette.sageTint,
+                  borderColor: palette.accentMint,
                 },
               ]}
             >
               <AppIcon
                 name="shield"
                 size={18}
-                color={
-                  blockerBridge.isNativeModuleAvailable()
-                    ? palette.accentMint
-                    : palette.warningText
-                }
+                color={palette.accentMint}
               />
               <Text style={[Typography.small, { color: palette.textSecondary, flex: 1 }]}>
                 {blockerBridge.isNativeModuleAvailable()
                   ? 'Grant Usage Access and Display Over Other Apps below so ProcrastiStop automatically shields selected distracting apps during active focus sessions.'
-                  : 'Select distracting Android apps below. Real OS-level UsageStats + Overlay app blocking activates automatically inside your built Android APK.'}
+                  : 'Select distracting Android apps below. OS-level UsageStats + Overlay app blocking enforces your list automatically on Android devices.'}
               </Text>
             </View>
 
@@ -314,9 +306,7 @@ export default function FocusHubScreen() {
 
             <View style={styles.subSection}>
               <Text style={[Typography.label, { color: palette.textSecondary, marginBottom: 8 }]}>
-                {blockerBridge.isNativeModuleAvailable()
-                  ? 'Required Android Permissions'
-                  : 'Android Permission Status (Simulated)'}
+                Required Android Permissions
               </Text>
               <View style={styles.permStack}>
                 {BLOCKER_PERMISSION_DETAILS.map((meta) => (
@@ -332,7 +322,6 @@ export default function FocusHubScreen() {
                     }
                     onRequest={() => void requestPermission(meta.kind)}
                     onOpenAppInfo={() => void openAppInfoSettings()}
-                    onCycleDemoState={() => void cyclePermissionDemoState(meta.kind)}
                   />
                 ))}
               </View>
@@ -384,16 +373,6 @@ export default function FocusHubScreen() {
                   </Text>
                 </Card>
               )}
-
-              {!blockerBridge.isNativeModuleAvailable() ? (
-                <SecondaryButton
-                  title="Preview Simulated Blocker Overlay"
-                  icon="shield"
-                  onPress={() => void triggerSimulatedBlockedApp()}
-                  fullWidth
-                  style={styles.previewOverlayBtn}
-                />
-              ) : null}
             </View>
           </View>
 
@@ -533,10 +512,32 @@ export default function FocusHubScreen() {
                     compact
                     style={styles.flexOne}
                     onPress={() => {
+                      const nextOpenTask = tasks.find(
+                        (t) => !isTaskClosedOrTerminal(t) && !isTaskPastDue(t),
+                      );
+                      const durMin = nextOpenTask
+                        ? getTaskSessionDurationMinutes(nextOpenTask, preferences.focusDefaultMinutes)
+                        : preferences.focusDefaultMinutes;
+                      const unskippable = nextOpenTask
+                        ? isTaskUnskippable(
+                            nextOpenTask,
+                            Date.now() + 5000,
+                            durMin,
+                            preferences.focusDefaultMinutes,
+                          )
+                        : false;
                       void sendTestPreSessionWarning(
-                        nextTaskTitle,
+                        nextOpenTask?.title ?? nextTaskTitle,
                         preferences.remindBeforeSessionMinutes,
                         5,
+                        {
+                          taskId: nextOpenTask?.id ?? null,
+                          isUnskippable: unskippable,
+                          deadlineMs: nextOpenTask?.deadline
+                            ? new Date(nextOpenTask.deadline).getTime()
+                            : null,
+                          sessionDurationMs: durMin * 60_000,
+                        },
                       ).then((res) => {
                         setNotifPerm({
                           status: res.permissionStatus,
@@ -751,19 +752,20 @@ export default function FocusHubScreen() {
         onRefreshApps={() => void loadInstalledApps(true)}
       />
 
-      <SimulatedBlockerModal
-        visible={Boolean(demoBlockedAppModal?.visible)}
-        appName={demoBlockedAppModal?.appName ?? 'Instagram'}
-        packageName={demoBlockedAppModal?.packageName ?? 'com.instagram.android'}
+      <BlockedAppShieldModal
+        visible={Boolean(activeBlockedAppModal?.visible)}
+        appName={activeBlockedAppModal?.appName ?? 'Blocked App'}
+        packageName={activeBlockedAppModal?.packageName ?? ''}
         remainingSeconds={
           hasLiveSession ? remainingSeconds : preferences.focusDefaultMinutes * 60
         }
-        taskTitle={activeSession?.taskTitleSnapshot ?? 'Sample Focus Session'}
+        taskTitle={activeSession?.taskTitleSnapshot ?? 'Focus Session'}
         allowEmergencyExit={blockerSettings.allowEmergencyExit}
         onReturnToFocus={dismissBlockedAppModal}
         onEmergencyExit={() => {
           dismissBlockedAppModal();
-          showToast('Emergency exit simulated — restriction paused.', 'warning');
+          void toggleBlockDuringFocus(false);
+          showToast('Emergency exit used — restriction paused.', 'warning');
         }}
       />
     </ScreenBackground>

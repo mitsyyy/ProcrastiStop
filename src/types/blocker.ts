@@ -44,7 +44,6 @@ export type BlockerRuntimeStatus = 'inactive' | 'monitoring' | 'paused' | 'unava
 
 export interface BlockerActivationResult {
   runtimeStatus: BlockerRuntimeStatus;
-  isSimulated: boolean;
   message: string;
 }
 
@@ -54,15 +53,7 @@ export interface BlockerBridge {
   requestPermission(kind: BlockerPermissionKind): Promise<BlockerPermissionStatus>;
   openAppInfoSettings(): Promise<boolean>;
   getInstalledApps(): Promise<InstalledAppInfo[]>;
-  setSimulatedPermission(
-    kind: BlockerPermissionKind,
-    status: BlockerPermissionStatus,
-  ): Promise<BlockerPermissionsState>;
   activateBlocker(packages: string[], allowEmergencyExit?: boolean): Promise<BlockerActivationResult>;
   pauseBlocker(): Promise<BlockerRuntimeStatus>;
   deactivateBlocker(): Promise<BlockerRuntimeStatus>;
-  simulateAppLaunchAttempt(
-    packageName: string,
-    displayName: string,
-  ): Promise<{ blocked: boolean; reason: string }>;
 }

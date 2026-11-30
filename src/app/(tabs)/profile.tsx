@@ -60,7 +60,7 @@ export default function ProfileScreen() {
   const sessions = useFocusStore((s) => s.sessions);
   const permissions = useBlockerStore((s) => s.permissions);
   const requestPermission = useBlockerStore((s) => s.requestPermission);
-  const cyclePermissionDemoState = useBlockerStore((s) => s.cyclePermissionDemoState);
+  const openAppInfoSettings = useBlockerStore((s) => s.openAppInfoSettings);
 
   const { summary } = useAnalytics();
   const resetDemoData = useDemoReset();
@@ -592,17 +592,21 @@ export default function ProfileScreen() {
 
           {/* Blocker Permissions Quick Status */}
           <View style={styles.section}>
-            <SectionHeader title="Blocker Permissions" eyebrow="Android Simulation" />
+            <SectionHeader title="Blocker Permissions" eyebrow="Android App Blocker" />
             <View style={styles.permList}>
               {BLOCKER_PERMISSION_DETAILS.map((meta) => (
                 <BlockerStatusCard
                   key={meta.kind}
+                  kind={meta.kind}
                   title={meta.title}
                   description={meta.description}
                   settingPath={meta.androidSettingLabel}
                   status={permissions[meta.kind]}
+                  usageAccessRestricted={
+                    meta.kind === 'usageAccess' && Boolean(permissions.usageAccessRestricted)
+                  }
                   onRequest={() => void requestPermission(meta.kind)}
-                  onCycleDemoState={() => void cyclePermissionDemoState(meta.kind)}
+                  onOpenAppInfo={() => void openAppInfoSettings()}
                 />
               ))}
             </View>

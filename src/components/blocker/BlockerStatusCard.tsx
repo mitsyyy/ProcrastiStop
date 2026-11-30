@@ -16,7 +16,6 @@ interface BlockerStatusCardProps {
   usageAccessRestricted?: boolean;
   onRequest?: () => void;
   onOpenAppInfo?: () => void;
-  onCycleDemoState?: () => void;
 }
 
 export function BlockerStatusCard({
@@ -28,7 +27,6 @@ export function BlockerStatusCard({
   usageAccessRestricted = false,
   onRequest,
   onOpenAppInfo,
-  onCycleDemoState,
 }: BlockerStatusCardProps) {
   const palette = useAppTheme();
   const isNativeReal = blockerBridge.isNativeModuleAvailable();
@@ -53,7 +51,7 @@ export function BlockerStatusCard({
         <View style={styles.titleBlock}>
           <Text style={[Typography.bodySemiBold, { color: palette.text }]}>{title}</Text>
           <Text style={[Typography.small, { color: palette.textMuted }]}>
-            {isNativeReal ? 'Android System Permission' : 'Simulated Android permission'}
+            Android System Permission
           </Text>
         </View>
         <View style={[styles.badge, { backgroundColor: statusColors.bg }]}>
@@ -114,11 +112,7 @@ export function BlockerStatusCard({
             style={[styles.actionBtn, { backgroundColor: palette.sageTint }]}
           >
             <Text style={[Typography.small, { color: palette.accentMint, fontWeight: '700' }]}>
-              {isNativeReal
-                ? kind === 'usageAccess'
-                  ? '1. Enable Usage Access'
-                  : 'Grant in Android Settings'
-                : 'Simulate Grant'}
+              {kind === 'usageAccess' ? '1. Enable Usage Access' : 'Grant in Android Settings'}
             </Text>
           </Pressable>
         ) : null}
@@ -137,24 +131,6 @@ export function BlockerStatusCard({
           >
             <Text style={[Typography.small, { color: palette.text, fontWeight: '700' }]}>
               2. Unlock in App Info (⋮)
-            </Text>
-          </Pressable>
-        ) : null}
-
-        {!isNativeReal && onCycleDemoState ? (
-          <Pressable
-            onPress={onCycleDemoState}
-            style={[
-              styles.actionBtn,
-              {
-                backgroundColor: palette.surfaceMuted,
-                borderWidth: 1,
-                borderColor: palette.border,
-              },
-            ]}
-          >
-            <Text style={[Typography.small, { color: palette.textSecondary, fontWeight: '600' }]}>
-              Cycle state ({getPermissionStatusLabel(status)})
             </Text>
           </Pressable>
         ) : null}

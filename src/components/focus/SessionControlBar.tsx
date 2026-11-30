@@ -9,33 +9,31 @@ interface SessionControlBarProps {
   isRunning: boolean;
   onTogglePause: () => void;
   onEndSession: () => void;
-  onTriggerCheckpoint?: () => void;
-  checkpointEnabled?: boolean;
+  onOpenAppBlocking?: () => void;
 }
 
 export function SessionControlBar({
   isRunning,
   onTogglePause,
   onEndSession,
-  onTriggerCheckpoint,
-  checkpointEnabled = true,
+  onOpenAppBlocking,
 }: SessionControlBarProps) {
   const palette = useAppTheme();
 
   return (
     <View style={styles.row}>
-      {onTriggerCheckpoint ? (
+      {onOpenAppBlocking ? (
         <Pressable
-          onPress={onTriggerCheckpoint}
+          onPress={onOpenAppBlocking}
           style={({ pressed }) => [styles.sideControl, pressed && styles.pressed]}
           accessibilityRole="button"
-          accessibilityLabel="Open camera checkpoint"
+          accessibilityLabel="Open App Blocking settings"
         >
           <View style={styles.sideCircle}>
-            <AppIcon name="camera" size={20} color="#ffffff" />
+            <AppIcon name="shield" size={20} color="#ffffff" />
           </View>
           <Text style={[Typography.small, styles.sideLabel]} numberOfLines={1}>
-            {checkpointEnabled ? 'Checkpoint' : 'Check in'}
+            Guard
           </Text>
         </Pressable>
       ) : null}
