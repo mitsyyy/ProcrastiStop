@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { AppState, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { StayFreeAppPickerModal } from '@/components/blocker/AppPickerModal';
 import { AppSelectionItem } from '@/components/blocker/AppSelectionItem';
 import { BlockerStatusCard } from '@/components/blocker/BlockerStatusCard';
 import { SimulatedBlockerModal } from '@/components/blocker/SimulatedBlockerModal';
@@ -58,6 +59,7 @@ export default function FocusHubScreen() {
   );
   const [scheduledCount, setScheduledCount] = useState(0);
   const [syncSummary, setSyncSummary] = useState<NotificationSyncSummary | null>(null);
+  const [appPickerVisible, setAppPickerVisible] = useState(false);
 
   const tasks = useTaskStore((s) => s.tasks);
   const activeSession = useFocusStore((s) => s.activeSession);
@@ -97,17 +99,27 @@ export default function FocusHubScreen() {
   });
 
   const blockerSettings = useBlockerStore((s) => s.settings);
+  const installedApps = useBlockerStore((s) => s.installedApps);
+  const loadingApps = useBlockerStore((s) => s.loadingApps);
   const permissions = useBlockerStore((s) => s.permissions);
   const runtimeStatus = useBlockerStore((s) => s.runtimeStatus);
   const demoBlockedAppModal = useBlockerStore((s) => s.demoBlockedAppModal);
+  const loadInstalledApps = useBlockerStore((s) => s.loadInstalledApps);
+  const openAppInfoSettings = useBlockerStore((s) => s.openAppInfoSettings);
   const toggleBlockerEnabled = useBlockerStore((s) => s.toggleBlockerEnabled);
   const toggleBlockDuringFocus = useBlockerStore((s) => s.toggleBlockDuringFocus);
   const toggleEmergencyExit = useBlockerStore((s) => s.toggleEmergencyExit);
   const toggleAppSelection = useBlockerStore((s) => s.toggleAppSelection);
+  const saveSelectedPackages = useBlockerStore((s) => s.saveSelectedPackages);
   const requestPermission = useBlockerStore((s) => s.requestPermission);
   const cyclePermissionDemoState = useBlockerStore((s) => s.cyclePermissionDemoState);
   const triggerSimulatedBlockedApp = useBlockerStore((s) => s.triggerSimulatedBlockedApp);
   const dismissBlockedAppModal = useBlockerStore((s) => s.dismissBlockedAppModal);
+
+  const openAppPicker = () => {
+    void loadInstalledApps();
+    setAppPickerVisible(true);
+  };
 
   const { summary } = useAnalytics();
   const reminders = useReminders();
@@ -302,48 +314,86 @@ export default function FocusHubScreen() {
 
             <View style={styles.subSection}>
               <Text style={[Typography.label, { color: palette.textSecondary, marginBottom: 8 }]}>
-                Selected Android Apps
-              </Text>
-              <Card noPadding>
-                <View style={styles.appListPad}>
-                  {blockerSettings.selectedApps.map((app, idx, arr) => (
-                    <AppSelectionItem
-                      key={app.packageName}
-                      item={app}
-                      disabled={!blockerSettings.enabled}
-                      isLast={idx === arr.length - 1}
-                      onToggle={() => void toggleAppSelection(app.packageName)}
-                    />
-                  ))}
-                </View>
-              </Card>
-
-              <SecondaryButton
-                title="Preview Simulated Blocker Overlay"
-                icon="shield"
-                onPress={() => void triggerSimulatedBlockedApp()}
-                fullWidth
-                style={styles.previewOverlayBtn}
-              />
-            </View>
-
-            <View style={styles.subSection}>
-              <Text style={[Typography.label, { color: palette.textSecondary, marginBottom: 8 }]}>
-                Android Permission Status (Simulated)
+                {blockerBridge.isNativeModuleAvailable()
+                  ? 'Required Android Permissions'
+                  : 'Android Permission Status (Simulated)'}
               </Text>
               <View style={styles.permStack}>
                 {BLOCKER_PERMISSION_DETAILS.map((meta) => (
                   <BlockerStatusCard
                     key={meta.kind}
+                    kind={meta.kind}
                     title={meta.title}
                     description={meta.description}
                     settingPath={meta.androidSettingLabel}
                     status={permissions[meta.kind]}
+                    usageAccessRestricted={
+                      meta.kind === 'usageAccess' && Boolean(permissions.usageAccessRestricted)
+                    }
                     onRequest={() => void requestPermission(meta.kind)}
+                    onOpenAppInfo={() => void openAppInfoSettings()}
                     onCycleDemoState={() => void cyclePermissionDemoState(meta.kind)}
                   />
                 ))}
               </View>
+            </View>
+
+            <View style={styles.subSection}>
+              <View style={styles.appsHeaderRow}>
+                <Text style={[Typography.label, { color: palette.textSecondary }]}>
+                  Blocked Apps ({selectedCount}
+                  {installedApps.length > 0 ? ` of ${installedApps.length} installed` : ''})
+                </Text>
+                <Pressable onPress={openAppPicker} hitSlop={8}>
+                  <Text
+                    style={[Typography.caption, { color: palette.accentMint, fontWeight: '700' }]}
+                  >
+                    + Select Apps & Categories
+                  </Text>
+                </Pressable>
+              </View>
+
+              <PrimaryButton
+                title={`Select Apps & Categories (${selectedCount} blocked)`}
+                icon="shield"
+                onPress={openAppPicker}
+              />
+
+              {blockerSettings.selectedApps.filter((a) => a.selected).length > 0 ? (
+                <Card noPadding style={{ marginTop: Spacing.sm }}>
+                  <View style={styles.appListPad}>
+                    {blockerSettings.selectedApps
+                      .filter((a) => a.selected)
+                      .map((app, idx, arr) => (
+                        <AppSelectionItem
+                          key={app.packageName}
+                          item={app}
+                          disabled={!blockerSettings.enabled}
+                          isLast={idx === arr.length - 1}
+                          onToggle={() => void toggleAppSelection(app.packageName)}
+                        />
+                      ))}
+                  </View>
+                </Card>
+              ) : (
+                <Card style={{ marginTop: Spacing.sm }}>
+                  <Text style={[Typography.caption, { color: palette.textMuted }]}>
+                    No apps selected yet. Tap &ldquo;Select Apps &amp; Categories&rdquo; above to
+                    choose from all installed apps on your phone (Chrome, Instagram, Shopee, games,
+                    and more).
+                  </Text>
+                </Card>
+              )}
+
+              {!blockerBridge.isNativeModuleAvailable() ? (
+                <SecondaryButton
+                  title="Preview Simulated Blocker Overlay"
+                  icon="shield"
+                  onPress={() => void triggerSimulatedBlockedApp()}
+                  fullWidth
+                  style={styles.previewOverlayBtn}
+                />
+              ) : null}
             </View>
           </View>
 
@@ -680,6 +730,27 @@ export default function FocusHubScreen() {
         </View>
       </ScrollView>
 
+      <StayFreeAppPickerModal
+        visible={appPickerVisible}
+        installedApps={installedApps}
+        loadingApps={loadingApps}
+        initialSelectedPackages={blockerSettings.selectedApps
+          .filter((a) => a.selected)
+          .map((a) => a.packageName)}
+        onClose={() => setAppPickerVisible(false)}
+        onSaveSelection={(pkgs) => {
+          void saveSelectedPackages(pkgs).then(() => {
+            showToast(
+              pkgs.length > 0
+                ? `${pkgs.length} app${pkgs.length === 1 ? '' : 's'} will be blocked during focus sessions.`
+                : 'Cleared blocked apps list.',
+              'success',
+            );
+          });
+        }}
+        onRefreshApps={() => void loadInstalledApps(true)}
+      />
+
       <SimulatedBlockerModal
         visible={Boolean(demoBlockedAppModal?.visible)}
         appName={demoBlockedAppModal?.appName ?? 'Instagram'}
@@ -775,6 +846,13 @@ const styles = StyleSheet.create({
   },
   subSection: {
     marginTop: Spacing.lg,
+  },
+  appsHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 8,
+    gap: Spacing.sm,
   },
   appListPad: {
     paddingHorizontal: Spacing.lg,
