@@ -18,6 +18,8 @@ export const STORAGE_KEYS = {
   ACTIVE_SESSION: '@procrastistop/active_session',
   BLOCKER_PERMISSIONS: '@procrastistop/blocker_permissions',
   AUTH_USER: '@procrastistop/auth_user',
+  USER_REGISTRY: '@procrastistop/user_registry',
+  ADMIN_AUDIT_LOGS: '@procrastistop/admin_audit_logs',
   ONBOARDING_COMPLETED: '@procrastistop/onboarding_completed',
   PERMISSION_ONBOARDING_COMPLETED: '@procrastistop/permission_onboarding_completed',
   SCHEDULED_NOTIFICATION_IDS: '@procrastistop/scheduled_notification_ids',

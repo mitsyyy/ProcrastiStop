@@ -580,7 +580,11 @@ export default function CameraCheckpointScreen() {
         return;
       }
 
-      const evalResult = evaluateLiveVisionFrame(frame, currentTarget);
+      const latestPrefs = useSettingsStore.getState().preferences;
+      const evalResult = evaluateLiveVisionFrame(frame, currentTarget, {
+        mediaPipeThreshold: latestPrefs.aiMediaPipeThreshold,
+        fineClassThreshold: latestPrefs.aiCheckpointConfidenceThreshold,
+      });
       setLiveEval(evalResult);
 
       if (evalResult.matched) {

@@ -92,6 +92,7 @@ interface FocusState {
     rescheduledForIso: string | null;
   }>;
   cancelSession: () => Promise<FocusSession | null>;
+  forceResetStuckSessions: () => Promise<{ resetSessionId: string | null }>;
   clearLastCompleted: () => void;
 }
 
@@ -1057,6 +1058,56 @@ export const useFocusStore = create<FocusState>((set, get) => ({
     }));
 
     return cancelled;
+  },
+
+  forceResetStuckSessions: async () => {
+    const { activeSession, completionNotificationId } = get();
+    await cancelScheduledNotification(completionNotificationId);
+    await disableAlarmExitLock();
+    await clearPendingAlarmIntent(activeSession?.taskId ?? null, 0);
+    await dismissDeliveredNotifications();
+    await clearStaleLastNotificationResponse();
+    await stopLiveCountdownService();
+
+    const nowIso = new Date().toISOString();
+    let resetSessionId: string | null = null;
+
+    if (activeSession) {
+      resetSessionId = activeSession.id;
+      await focusRepository.updateSession(activeSession.id, {
+        status: 'cancelled',
+        endedAt: nowIso,
+      });
+    }
+
+    // Also reconcile any orphaned active/paused/checkpoint sessions in persisted storage
+    const allSessions = await focusRepository.getSessions();
+    for (const s of allSessions) {
+      if (s.status === 'active' || s.status === 'paused' || s.status === 'checkpoint') {
+        if (!resetSessionId) resetSessionId = s.id;
+        await focusRepository.updateSession(s.id, {
+          status: 'cancelled',
+          endedAt: nowIso,
+        });
+      }
+    }
+
+    await sessionPersistence.clear();
+    await useBlockerStore.getState().syncWithSession(null);
+    const refreshed = await focusRepository.getSessions();
+
+    set({
+      sessions: refreshed,
+      activeSession: null,
+      endTimestampMs: null,
+      remainingSeconds: 0,
+      checkpointTriggered: false,
+      completionNotificationId: null,
+      lastCompletedSession: null,
+      lastSkippedRescheduledAt: null,
+    });
+
+    return { resetSessionId };
   },
 
   clearLastCompleted: () => set({ lastCompletedSession: null, lastSkippedRescheduledAt: null }),

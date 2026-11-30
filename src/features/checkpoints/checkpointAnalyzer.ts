@@ -381,10 +381,26 @@ function hasValid3DGeometry(
  *
  * Strictly blocks boxes, cartons, wrappers, bottles, phones, cards, receipts, and empty bedding.
  */
+export interface VisionThresholdConfig {
+  mediaPipeThreshold?: number;
+  fineClassThreshold?: number;
+}
+
 export function evaluateLiveVisionFrame(
   frame: LiveVisionFrameEvent,
   targetItem: CheckpointTargetItem,
+  thresholds?: VisionThresholdConfig,
 ): LiveFrameEvaluation {
+  const minMediaPipeScore =
+    typeof thresholds?.mediaPipeThreshold === 'number' &&
+    Number.isFinite(thresholds.mediaPipeThreshold)
+      ? Math.min(0.65, Math.max(0.15, thresholds.mediaPipeThreshold))
+      : MIN_MEDIAPIPE_3D_SCORE;
+  const minFineClassConf =
+    typeof thresholds?.fineClassThreshold === 'number' &&
+    Number.isFinite(thresholds.fineClassThreshold)
+      ? Math.min(0.8, Math.max(0.25, thresholds.fineClassThreshold))
+      : MIN_FINE_CLASS_CONFIDENCE;
   const option = getCheckpointItemOption(targetItem);
   const detections = [...(frame.detections ?? [])].sort((a, b) => b.score - a.score);
   const fineLabels = [...(frame.labels ?? [])].sort((a, b) => b.confidence - a.confidence);
@@ -450,7 +466,7 @@ export function evaluateLiveVisionFrame(
   const matching3D = detections.filter(
     (det) =>
       det.source === 'mediapipe_3d' &&
-      det.score >= MIN_MEDIAPIPE_3D_SCORE &&
+      det.score >= minMediaPipeScore &&
       doesLabelMatchSynonyms(det.category, option.detectorClasses) &&
       hasValid3DGeometry(det, option),
   );
@@ -479,7 +495,7 @@ export function evaluateLiveVisionFrame(
   // ---------------------------------------------------------------------------
   const matchingFine = fineLabels.filter(
     (lbl) =>
-      lbl.confidence >= MIN_FINE_CLASS_CONFIDENCE &&
+      lbl.confidence >= minFineClassConf &&
       doesLabelMatchSynonyms(lbl.text, option.fineSynonyms),
   );
 
