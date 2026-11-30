@@ -67,8 +67,9 @@ export default function ProfileScreen() {
 
   const maxDailyMins = Math.max(
     45,
-    ...(summary?.dailyBreakdown.map((d) => d.minutes) ?? [60]),
+    ...(summary?.dailyBreakdown.map((d) => d.minutes) ?? [45]),
   );
+  const todayIndex = (new Date().getDay() + 6) % 7;
   const maxCategoryMins = Math.max(
     30,
     ...(summary?.categoryBreakdown.map((c) => c.minutes) ?? [45]),
@@ -196,23 +197,30 @@ export default function ProfileScreen() {
               </View>
               <View style={styles.barChart}>
                 {(summary?.dailyBreakdown ?? []).map((point, idx) => {
-                  const pct = Math.max(12, Math.round((point.minutes / maxDailyMins) * 100));
-                  const isPeak =
-                    point.minutes > 0 &&
-                    point.minutes ===
-                      Math.max(...(summary?.dailyBreakdown ?? []).map((d) => d.minutes));
+                  const isToday = idx === todayIndex;
+                  const pct =
+                    point.minutes > 0
+                      ? Math.max(16, Math.round((point.minutes / maxDailyMins) * 100))
+                      : 10;
                   return (
                     <View key={`${point.dateKey}-${idx}`} style={styles.barCol}>
                       <Text
                         numberOfLines={1}
                         adjustsFontSizeToFit
                         minimumFontScale={0.75}
-                        style={[Typography.small, styles.barValueLabel, { color: palette.textMuted }]}
+                        style={[
+                          Typography.small,
+                          styles.barValueLabel,
+                          {
+                            color: isToday ? palette.energyOrange : palette.textMuted,
+                            fontWeight: isToday ? '700' : '500',
+                          },
+                        ]}
                       >
-                        {point.minutes > 0 ? `${point.minutes}m` : ' '}
+                        {point.minutes > 0 ? `${point.minutes}m` : isToday ? '0m' : ' '}
                       </Text>
                       <View style={styles.barTrack}>
-                        {isPeak ? (
+                        {isToday ? (
                           <LinearGradient
                             colors={palette.energyGradient}
                             style={[styles.barItem, { height: `${pct}%` }]}
@@ -224,9 +232,13 @@ export default function ProfileScreen() {
                               {
                                 height: `${pct}%`,
                                 backgroundColor:
-                                  palette.mode === 'dark'
-                                    ? 'rgba(255,255,255,0.2)'
-                                    : palette.sageTint,
+                                  point.minutes > 0
+                                    ? palette.mode === 'dark'
+                                      ? 'rgba(85, 221, 160, 0.36)'
+                                      : palette.primary
+                                    : palette.mode === 'dark'
+                                      ? 'rgba(255,255,255,0.16)'
+                                      : palette.sageTint,
                               },
                             ]}
                           />
@@ -234,7 +246,14 @@ export default function ProfileScreen() {
                       </View>
                       <Text
                         numberOfLines={1}
-                        style={[Typography.small, styles.dayAxisLabel, { color: palette.textMuted }]}
+                        style={[
+                          Typography.small,
+                          styles.dayAxisLabel,
+                          {
+                            color: isToday ? palette.energyOrange : palette.textMuted,
+                            fontWeight: isToday ? '800' : '600',
+                          },
+                        ]}
                       >
                         {point.dayLabel}
                       </Text>

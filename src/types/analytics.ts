@@ -2,6 +2,8 @@ export interface DailyFocusPoint {
   dayLabel: string;
   dateKey: string;
   minutes: number;
+  dayIndex?: number; // 0 = Monday ... 6 = Sunday
+  isToday?: boolean;
 }
 
 export interface CategoryFocusPoint {
@@ -22,6 +24,7 @@ export interface AnalyticsSummary {
   totalFocusedMinutes: number;
   todayFocusedMinutes: number;
   weekFocusedMinutes: number;
+  todayIndex: number; // 0 = Monday ... 6 = Sunday
   completedSessionsCount: number;
   averageSessionMinutes: number;
   currentStreakDays: number;
