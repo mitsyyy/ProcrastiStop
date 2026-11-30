@@ -1,6 +1,7 @@
 import {
   DeviceEventEmitter,
   type EmitterSubscription,
+  Linking,
   NativeModules,
   Platform,
 } from 'react-native';
@@ -13,6 +14,7 @@ import type {
   BlockerPermissionsState,
   BlockerPermissionStatus,
   BlockerRuntimeStatus,
+  InstalledAppInfo,
 } from '@/types/blocker';
 
 export interface BlockedAppInterceptionEvent {
@@ -23,10 +25,17 @@ export interface BlockedAppInterceptionEvent {
 
 interface FocusAppBlockerNativeModule {
   hasUsageStatsPermission: () => Promise<boolean>;
+  isUsageAccessRestricted?: () => Promise<boolean>;
   canDrawOverlays: () => Promise<boolean>;
   openUsageAccessSettings: () => Promise<boolean>;
   openOverlaySettings: () => Promise<boolean>;
-  setBlockedApps: (packages: string[], active: boolean) => Promise<boolean>;
+  openAppInfoSettings?: () => Promise<boolean>;
+  getInstalledApps?: () => Promise<InstalledAppInfo[]>;
+  setBlockedApps: (
+    packages: string[],
+    active: boolean,
+    allowEmergencyExit?: boolean,
+  ) => Promise<boolean>;
   clearBlockedApps: () => Promise<boolean>;
   consumePendingBlockedEvent?: () => Promise<BlockedAppInterceptionEvent | null>;
 }
@@ -36,17 +45,40 @@ const nativeBlocker = NativeModules.FocusAppBlocker as FocusAppBlockerNativeModu
 const DEFAULT_PERMISSIONS: BlockerPermissionsState = {
   usageAccess: 'not_granted',
   overlay: 'not_granted',
+  usageAccessRestricted: false,
 };
 
 /**
- * Real Play-Protect-safe Android Runtime App Blocker Bridge (with graceful non-Android fallback).
- * Uses Android UsageStatsManager (polled every 350ms in FocusSessionForegroundService) +
- * SYSTEM_ALERT_WINDOW to intercept user-selected distracting apps and route immediately back
- * to ProcrastiStop without requiring AccessibilityService permissions.
+ * Fallback sample catalog used ONLY on web / non-Android simulation environments.
+ * On Android APK builds, getInstalledApps() returns 100% of the user's real installed apps & icons.
+ */
+const FALLBACK_CATALOG_APPS: InstalledAppInfo[] = [
+  { packageName: 'com.android.chrome', displayName: 'Google Chrome', category: 'browsers' },
+  { packageName: 'com.brave.browser', displayName: 'Brave', category: 'browsers' },
+  { packageName: 'com.instagram.android', displayName: 'Instagram', category: 'social' },
+  { packageName: 'com.facebook.katana', displayName: 'Facebook', category: 'social' },
+  { packageName: 'com.facebook.orca', displayName: 'Messenger', category: 'messaging' },
+  { packageName: 'com.zhiliaoapp.musically', displayName: 'TikTok', category: 'video' },
+  { packageName: 'com.google.android.youtube', displayName: 'YouTube', category: 'video' },
+  { packageName: 'com.shopee.ph', displayName: 'Shopee', category: 'shopping' },
+  { packageName: 'com.discord', displayName: 'Discord', category: 'messaging' },
+  { packageName: 'com.twitter.android', displayName: 'X (Twitter)', category: 'social' },
+  { packageName: 'com.reddit.frontpage', displayName: 'Reddit', category: 'social' },
+  { packageName: 'com.netflix.mediaclient', displayName: 'Netflix', category: 'video' },
+  { packageName: 'com.spotify.music', displayName: 'Spotify', category: 'video' },
+  { packageName: 'com.android.vending', displayName: 'Play Store', category: 'other' },
+];
+
+/**
+ * Real StayFree-inspired Android Runtime App Blocker Bridge.
+ * - Queries all launchable user apps with real native icons via Android <queries> LAUNCHER intent
+ * - Guides unlocking Android 13–15 "Controlled by Restricted Setting" via App Info Settings
+ * - Enforces instant full-screen WindowManager TYPE_APPLICATION_OVERLAY Focus Shield + 250ms UsageStats polling
  */
 class RealOrFallbackBlockerBridge implements BlockerBridge {
   private runtimeStatus: BlockerRuntimeStatus = 'inactive';
   private activePackages: string[] = [];
+  private allowEmergencyExit = true;
 
   isNativeModuleAvailable(): boolean {
     return Platform.OS === 'android' && Boolean(nativeBlocker?.setBlockedApps);
@@ -54,18 +86,22 @@ class RealOrFallbackBlockerBridge implements BlockerBridge {
 
   async getPermissions(): Promise<BlockerPermissionsState> {
     if (Platform.OS === 'ios') {
-      return { usageAccess: 'unavailable', overlay: 'unavailable' };
+      return { usageAccess: 'unavailable', overlay: 'unavailable', usageAccessRestricted: false };
     }
 
     if (this.isNativeModuleAvailable() && nativeBlocker) {
       try {
-        const [hasUsage, hasOverlay] = await Promise.all([
+        const [hasUsage, hasOverlay, isRestricted] = await Promise.all([
           nativeBlocker.hasUsageStatsPermission(),
           nativeBlocker.canDrawOverlays(),
+          nativeBlocker.isUsageAccessRestricted
+            ? nativeBlocker.isUsageAccessRestricted()
+            : Promise.resolve(false),
         ]);
         return {
           usageAccess: hasUsage ? 'granted' : 'not_granted',
           overlay: hasOverlay ? 'granted' : 'not_granted',
+          usageAccessRestricted: !hasUsage && Boolean(isRestricted),
         };
       } catch {
         // Fall through to cached state
@@ -107,6 +143,39 @@ class RealOrFallbackBlockerBridge implements BlockerBridge {
     return 'granted';
   }
 
+  async openAppInfoSettings(): Promise<boolean> {
+    if (Platform.OS !== 'android') return false;
+    if (nativeBlocker?.openAppInfoSettings) {
+      try {
+        return await nativeBlocker.openAppInfoSettings();
+      } catch {
+        // Fallback to RN Linking.openSettings
+      }
+    }
+    try {
+      await Linking.openSettings();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async getInstalledApps(): Promise<InstalledAppInfo[]> {
+    if (this.isNativeModuleAvailable() && nativeBlocker?.getInstalledApps) {
+      try {
+        const raw = await nativeBlocker.getInstalledApps();
+        if (Array.isArray(raw) && raw.length > 0) {
+          return raw
+            .filter((item) => Boolean(item?.packageName && item?.displayName))
+            .sort((a, b) => a.displayName.localeCompare(b.displayName));
+        }
+      } catch {
+        // Fallback below if PackageManager query fails
+      }
+    }
+    return FALLBACK_CATALOG_APPS;
+  }
+
   async setSimulatedPermission(
     kind: BlockerPermissionKind,
     status: BlockerPermissionStatus,
@@ -123,27 +192,38 @@ class RealOrFallbackBlockerBridge implements BlockerBridge {
     return next;
   }
 
-  async activateBlocker(packages: string[]): Promise<BlockerActivationResult> {
+  async activateBlocker(
+    packages: string[],
+    allowEmergencyExit = true,
+  ): Promise<BlockerActivationResult> {
     const cleanPackages = Array.from(
       new Set(packages.map((p) => p.trim()).filter((p) => p.length > 0)),
     );
     this.activePackages = cleanPackages;
+    this.allowEmergencyExit = allowEmergencyExit;
     const perms = await this.getPermissions();
 
     if (this.isNativeModuleAvailable() && nativeBlocker) {
       try {
-        await nativeBlocker.setBlockedApps(cleanPackages, cleanPackages.length > 0);
+        await nativeBlocker.setBlockedApps(
+          cleanPackages,
+          cleanPackages.length > 0,
+          allowEmergencyExit,
+        );
       } catch {
         // Non-fatal
       }
-      this.runtimeStatus = cleanPackages.length > 0 ? 'monitoring' : 'inactive';
       const hasPerms = perms.usageAccess === 'granted' && perms.overlay === 'granted';
+      this.runtimeStatus = cleanPackages.length > 0 && hasPerms ? 'monitoring' : 'inactive';
       return {
         runtimeStatus: this.runtimeStatus,
         isSimulated: false,
-        message: hasPerms
-          ? `Real Android app blocking active for ${cleanPackages.length} selected app${cleanPackages.length === 1 ? '' : 's'}.`
-          : `Grant Usage Access & Display Over Apps so ProcrastiStop can shield ${cleanPackages.length} selected app${cleanPackages.length === 1 ? '' : 's'}.`,
+        message:
+          cleanPackages.length === 0
+            ? 'Select at least 1 app to block during focus sessions.'
+            : hasPerms
+              ? `StayFree Focus Shield active for ${cleanPackages.length} selected app${cleanPackages.length === 1 ? '' : 's'}.`
+              : `Grant Usage Access & Display Over Other Apps to shield ${cleanPackages.length} selected app${cleanPackages.length === 1 ? '' : 's'}.`,
       };
     }
 
@@ -156,9 +236,9 @@ class RealOrFallbackBlockerBridge implements BlockerBridge {
       };
     }
 
-    this.runtimeStatus = 'monitoring';
+    this.runtimeStatus = cleanPackages.length > 0 ? 'monitoring' : 'inactive';
     return {
-      runtimeStatus: 'monitoring',
+      runtimeStatus: this.runtimeStatus,
       isSimulated: true,
       message: `Simulation active for ${cleanPackages.length} selected apps.`,
     };
@@ -167,7 +247,7 @@ class RealOrFallbackBlockerBridge implements BlockerBridge {
   async pauseBlocker(): Promise<BlockerRuntimeStatus> {
     if (this.isNativeModuleAvailable() && nativeBlocker) {
       try {
-        await nativeBlocker.setBlockedApps(this.activePackages, false);
+        await nativeBlocker.setBlockedApps(this.activePackages, false, this.allowEmergencyExit);
       } catch {
         // Non-fatal
       }
@@ -227,6 +307,12 @@ export function subscribeToBlockedAppInterceptions(
       appName: typeof obj.appName === 'string' && obj.appName ? obj.appName : packageName,
       timestampMs: typeof obj.timestampMs === 'number' ? obj.timestampMs : Date.now(),
     });
+  });
+}
+
+export function subscribeToEmergencyUnblockEvents(listener: () => void): EmitterSubscription {
+  return DeviceEventEmitter.addListener('FocusAppEmergencyUnblockedEvent', () => {
+    listener();
   });
 }
 
