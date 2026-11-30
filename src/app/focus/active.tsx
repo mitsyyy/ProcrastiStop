@@ -16,6 +16,7 @@ import { Layout, Radii, Spacing, Typography } from '@/constants/theme';
 import {
   canSkipAndRescheduleTask,
   formatTimeShort,
+  formatUnskippableWindowLabel,
   getLocalDateKey,
   SKIP_RESCHEDULE_DELAY_MS,
 } from '@/features/tasks/antiProcrastinationScheduler';
@@ -71,10 +72,20 @@ export default function ActiveFocusScreen() {
     ? (tasks.find((t) => t.id === activeSession.taskId) ?? null)
     : null;
 
+  const activePlannedMinutes =
+    activeSession?.plannedDurationMinutes ?? preferences.focusDefaultMinutes;
+
   const openEndModal = () => {
-    if (!canSkipAndRescheduleTask(linkedTask, Date.now())) {
+    if (
+      !canSkipAndRescheduleTask(
+        linkedTask,
+        Date.now(),
+        activePlannedMinutes,
+        preferences.focusDefaultMinutes,
+      )
+    ) {
       showToast(
-        '1 hour or less remains before your deadline — Skip & Reschedule is locked.',
+        `Unskippable window (≤ ${formatUnskippableWindowLabel(activePlannedMinutes)} before deadline) — Skip & Reschedule is locked.`,
         'warning',
       );
       return;
@@ -218,9 +229,16 @@ export default function ActiveFocusScreen() {
 
   const handleSkipEarly = async () => {
     setEndModalVisible(false);
-    if (!canSkipAndRescheduleTask(linkedTask, Date.now())) {
+    if (
+      !canSkipAndRescheduleTask(
+        linkedTask,
+        Date.now(),
+        activePlannedMinutes,
+        preferences.focusDefaultMinutes,
+      )
+    ) {
       showToast(
-        '1 hour or less remains before your deadline — Skip & Reschedule is locked.',
+        `Unskippable window (≤ ${formatUnskippableWindowLabel(activePlannedMinutes)} before deadline) — Skip & Reschedule is locked.`,
         'warning',
       );
       return;

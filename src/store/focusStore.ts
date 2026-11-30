@@ -838,8 +838,17 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       ? (useTaskStore.getState().tasks.find((t) => t.id === activeSession.taskId) ?? null)
       : null;
 
-    // Guardrail: do not allow skipping when <= 1 hour remains before deadline
-    if (!canSkipAndRescheduleTask(linkedTask, nowMs)) {
+    const fallbackDurationMinutes = useSettingsStore.getState().preferences.focusDefaultMinutes;
+
+    // Guardrail: do not allow skipping when deadline - now <= sessionDurationMs + 1 hour
+    if (
+      !canSkipAndRescheduleTask(
+        linkedTask,
+        nowMs,
+        activeSession.plannedDurationMinutes,
+        fallbackDurationMinutes,
+      )
+    ) {
       return { session: null, rescheduledForIso: null, markedMissed: false };
     }
 
@@ -906,10 +915,16 @@ export const useFocusStore = create<FocusState>((set, get) => ({
     await stopLiveCountdownService();
 
     const deadlineMs = getLinkedTaskDeadlineMs(taskId);
+    const fallbackDurationMinutes = useSettingsStore.getState().preferences.focusDefaultMinutes;
     const candidateReschedMs = nowMs + SKIP_RESCHEDULE_DELAY_MS;
-    const withinFinalHour = !canSkipAndRescheduleTask(linkedTask, nowMs);
+    const withinUnskippableBuffer = !canSkipAndRescheduleTask(
+      linkedTask,
+      nowMs,
+      plannedDurationMinutes,
+      fallbackDurationMinutes,
+    );
     const exceedsDueDate =
-      withinFinalHour ||
+      withinUnskippableBuffer ||
       (deadlineMs !== null && (nowMs >= deadlineMs || candidateReschedMs >= deadlineMs));
 
     const finalStatus = exceedsDueDate ? 'missed' : 'skipped';

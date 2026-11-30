@@ -30,6 +30,7 @@ import {
   ALARM_UNTOUCHED_TIMEOUT_MS,
   canSkipAndRescheduleTask,
   formatTimeShort,
+  formatUnskippableWindowLabel,
   getLocalDateKey,
   getTaskSessionDurationMinutes,
 } from '@/features/tasks/antiProcrastinationScheduler';
@@ -145,10 +146,32 @@ export default function CameraCheckpointScreen() {
   const lastUserTouchAtRef = useRef(0);
   const prevSessionBindKeyRef = useRef(sessionBindKey);
 
-  // Version 9 Item #2: Hide & block Skip when <= 1 hour (<= 3,600,000 ms) remains before deadline
+  const plannedMinutes = useMemo(() => {
+    const parsed = Number(paramDuration);
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 240) {
+      return Math.round(parsed);
+    }
+    if (linkedTask) {
+      return getTaskSessionDurationMinutes(linkedTask, preferences.focusDefaultMinutes);
+    }
+    return preferences.focusDefaultMinutes || 45;
+  }, [paramDuration, linkedTask, preferences.focusDefaultMinutes]);
+
+  const unskippableWindowLabel = useMemo(
+    () => formatUnskippableWindowLabel(plannedMinutes),
+    [plannedMinutes],
+  );
+
+  // Version 10 Feature 1: Hide & block Skip when (deadline - now) <= (sessionDurationMs + 1 hour)
   const canSkipByDeadline = useMemo(
-    () => canSkipAndRescheduleTask(linkedTask, nowClockMs),
-    [linkedTask, nowClockMs],
+    () =>
+      canSkipAndRescheduleTask(
+        linkedTask,
+        nowClockMs,
+        plannedMinutes,
+        preferences.focusDefaultMinutes,
+      ),
+    [linkedTask, nowClockMs, plannedMinutes, preferences.focusDefaultMinutes],
   );
   const canShowSkipButton =
     isGateMode && hoverElapsedSeconds >= SKIP_UNLOCK_HOVER_SECONDS && canSkipByDeadline;
@@ -163,17 +186,6 @@ export default function CameraCheckpointScreen() {
   }, [canShowSkipButton, canSkipByDeadline]);
 
   const nativeStreamAvailable = isNativeLiveCameraAvailable();
-
-  const plannedMinutes = useMemo(() => {
-    const parsed = Number(paramDuration);
-    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 240) {
-      return Math.round(parsed);
-    }
-    if (linkedTask) {
-      return getTaskSessionDurationMinutes(linkedTask, preferences.focusDefaultMinutes);
-    }
-    return preferences.focusDefaultMinutes || 45;
-  }, [paramDuration, linkedTask, preferences.focusDefaultMinutes]);
 
   const recordUserTouch = useCallback(() => {
     lastUserTouchAtRef.current = Date.now();
@@ -286,7 +298,8 @@ export default function CameraCheckpointScreen() {
     const currentToast = useSettingsStore.getState().toast;
     if (
       currentToast?.message.startsWith('Hover over your ') ||
-      currentToast?.message.startsWith('1 hour or less ')
+      currentToast?.message.startsWith('1 hour or less ') ||
+      currentToast?.message.startsWith('Unskippable window')
     ) {
       hideToast();
     }
@@ -300,7 +313,7 @@ export default function CameraCheckpointScreen() {
     const label = getCheckpointItemOption(activeTargetRef.current).shortLabel.toLowerCase();
     if (!canSkipByDeadlineRef.current) {
       showToast(
-        `1 hour or less before deadline — skipping is locked. Scan your ${label} to start.`,
+        `Unskippable window (≤ ${unskippableWindowLabel} before deadline) — skipping is locked. Scan your ${label} to start.`,
         'warning',
       );
       return;
@@ -311,7 +324,7 @@ export default function CameraCheckpointScreen() {
         : `Hover over your ${label} inside the guide box to start your session.`,
       'warning',
     );
-  }, [showToast]);
+  }, [showToast, unskippableWindowLabel]);
 
   // Untouched Alarm Auto-Miss (3 continuous minutes untouched -> stop alarm, release lock, mark Missed)
   const handleUntouchedAlarmTimeout = useCallback(async () => {
@@ -569,10 +582,17 @@ export default function CameraCheckpointScreen() {
 
   const handleSkipGate = async () => {
     recordUserTouch();
-    // Version 9 Item #2: Strictly block skipping when 1 hour or less remains before deadline
-    if (!canSkipAndRescheduleTask(linkedTask, Date.now())) {
+    // Version 10 Feature 1: Strictly block skipping when (deadline - now) <= (sessionDurationMs + 1h)
+    if (
+      !canSkipAndRescheduleTask(
+        linkedTask,
+        Date.now(),
+        plannedMinutes,
+        preferences.focusDefaultMinutes,
+      )
+    ) {
       showToast(
-        '1 hour or less remains before your deadline — Skip & Reschedule is disabled.',
+        `Unskippable window (≤ ${unskippableWindowLabel} before deadline) — Skip & Reschedule is disabled.`,
         'warning',
       );
       return;
@@ -844,7 +864,7 @@ export default function CameraCheckpointScreen() {
                     <View style={styles.finalHourLockPill}>
                       <AppIcon name="lock" size={14} color="#ffc83d" />
                       <Text style={[Typography.small, styles.finalHourLockText]}>
-                        1 hour or less before deadline — Skip &amp; Reschedule is locked.
+                        Within {unskippableWindowLabel} of deadline ({plannedMinutes}m session + 1h buffer) — Skip is locked.
                       </Text>
                     </View>
                   ) : null

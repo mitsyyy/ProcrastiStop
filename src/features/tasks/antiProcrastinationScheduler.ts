@@ -6,7 +6,10 @@ export const DEADLINE_BUFFER_HOURS = 24;
 export const DEADLINE_BUFFER_MS = DEADLINE_BUFFER_HOURS * 60 * 60 * 1000;
 export const SKIP_RESCHEDULE_DELAY_MINUTES = 60;
 export const SKIP_RESCHEDULE_DELAY_MS = SKIP_RESCHEDULE_DELAY_MINUTES * 60 * 1000;
+export const SNOOZE_DELAY_MINUTES = 30;
+export const SNOOZE_DELAY_MS = SNOOZE_DELAY_MINUTES * 60 * 1000;
 export const FINAL_HOUR_SKIP_LOCK_MS = 60 * 60 * 1000;
+export const POST_SESSION_SAFETY_BUFFER_MS = 3_600_000;
 export const AWAY_ABANDON_TIMEOUT_MINUTES = 5;
 export const AWAY_ABANDON_TIMEOUT_MS = AWAY_ABANDON_TIMEOUT_MINUTES * 60 * 1000;
 export const ALARM_UNTOUCHED_TIMEOUT_MINUTES = 3;
@@ -19,19 +22,81 @@ export const DEFAULT_DAILY_SESSION_TIME = '19:00';
 export const DEFAULT_SESSION_DURATION_MINUTES = 45;
 
 /**
- * Returns true only when strictly more than 1 hour (> 3,600,000 ms) remains before the
- * task's deadline. When 1 hour or less remains, Skip & Reschedule (+1 hour) must be
- * hidden and blocked so the user cannot push a session into or past the final hour.
+ * Resolves the active session duration in milliseconds for unskippable buffer checks,
+ * prioritizing an explicit active/selected session duration over task estimatedMinutes.
+ */
+export function resolveSessionDurationMinutesForLock(
+  task: Pick<Task, 'estimatedMinutes'> | null | undefined,
+  sessionDurationMinutesOverride?: number | null,
+  fallbackDurationMinutes = DEFAULT_SESSION_DURATION_MINUTES,
+): number {
+  if (
+    typeof sessionDurationMinutesOverride === 'number' &&
+    Number.isFinite(sessionDurationMinutesOverride) &&
+    sessionDurationMinutesOverride >= 1
+  ) {
+    return Math.min(240, Math.round(sessionDurationMinutesOverride));
+  }
+  if (task) {
+    return getTaskSessionDurationMinutes(task, fallbackDurationMinutes);
+  }
+  return Math.min(
+    240,
+    Math.max(1, Math.round(fallbackDurationMinutes || DEFAULT_SESSION_DURATION_MINUTES)),
+  );
+}
+
+/**
+ * Session-Aware Unskippable Buffer (Version 10 Feature 1):
+ * Formula: isUnskippable = (task.deadlineTimestamp - nowMs) <= (task.sessionDurationMs + 3,600,000)
+ * Ensures the user finishes the chosen session with at least 1 full free hour remaining before the deadline.
+ */
+export function isTaskUnskippable(
+  task: (Pick<Task, 'deadline'> & Partial<Pick<Task, 'estimatedMinutes'>>) | null | undefined,
+  nowMs = Date.now(),
+  sessionDurationMinutesOverride?: number | null,
+  fallbackDurationMinutes = DEFAULT_SESSION_DURATION_MINUTES,
+): boolean {
+  if (!task?.deadline) return false;
+  const deadlineTimestamp = new Date(task.deadline).getTime();
+  if (Number.isNaN(deadlineTimestamp)) return false;
+
+  const durationMinutes = resolveSessionDurationMinutesForLock(
+    { estimatedMinutes: task.estimatedMinutes ?? null },
+    sessionDurationMinutesOverride,
+    fallbackDurationMinutes,
+  );
+  const sessionDurationMs = durationMinutes * 60_000;
+  return deadlineTimestamp - nowMs <= sessionDurationMs + POST_SESSION_SAFETY_BUFFER_MS;
+}
+
+/**
+ * Formats the session-aware unskippable threshold (sessionDuration + 1 hour) for UI notices,
+ * e.g., 45 min -> "1h 45m", 60 min -> "2h", 30 min -> "1h 30m".
+ */
+export function formatUnskippableWindowLabel(sessionDurationMinutes: number): string {
+  const totalMins = Math.max(1, Math.round(sessionDurationMinutes)) + 60;
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
+
+/**
+ * Returns true only when the task is NOT inside the session-aware unskippable lock window
+ * ((deadline - now) > (sessionDurationMs + 3,600,000)).
  */
 export function canSkipAndRescheduleTask(
-  task: Pick<Task, 'deadline'> | null | undefined,
+  task: (Pick<Task, 'deadline'> & Partial<Pick<Task, 'estimatedMinutes'>>) | null | undefined,
   nowMs = Date.now(),
+  sessionDurationMinutesOverride?: number | null,
+  fallbackDurationMinutes = DEFAULT_SESSION_DURATION_MINUTES,
 ): boolean {
-  if (!task?.deadline) return true;
-  const deadlineMs = new Date(task.deadline).getTime();
-  if (Number.isNaN(deadlineMs)) return true;
-  const remainingMs = deadlineMs - nowMs;
-  return remainingMs > FINAL_HOUR_SKIP_LOCK_MS;
+  return !isTaskUnskippable(
+    task,
+    nowMs,
+    sessionDurationMinutesOverride,
+    fallbackDurationMinutes,
+  );
 }
 
 const PRIORITY_RANK: Record<TaskPriority, number> = {
