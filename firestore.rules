@@ -1,0 +1,87 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function hasNoPasswordField(data) {
+      return !('password' in data) && !('passwordHash' in data);
+    }
+
+    // Users collection and nested subcollections (tasks, sessions, checkpoints)
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+
+      // Account creation is handled by verified Email OTP backend or Admin SDK seed script.
+      // Never allow plaintext passwords or self-elevation to admin.
+      allow create: if isAdmin() && hasNoPasswordField(request.resource.data);
+
+      allow update: if hasNoPasswordField(request.resource.data) && (
+        isAdmin() ||
+        (
+          isOwner(uid) &&
+          request.resource.data.role == resource.data.role &&
+          request.resource.data.email == resource.data.email &&
+          request.resource.data.emailVerified == resource.data.emailVerified
+        )
+      );
+
+      allow delete: if isAdmin();
+
+      match /tasks/{taskId} {
+        allow read, write: if isOwner(uid) || isAdmin();
+      }
+
+      match /sessions/{sessionId} {
+        allow read, write: if isOwner(uid) || isAdmin();
+      }
+
+      match /checkpoints/{checkpointId} {
+        allow read, write: if isOwner(uid) || isAdmin();
+      }
+    }
+
+    // Admin collection-group read access across all users' tasks and sessions
+    match /{path=**}/tasks/{taskId} {
+      allow read: if isAdmin();
+    }
+
+    match /{path=**}/sessions/{sessionId} {
+      allow read: if isAdmin();
+    }
+
+    // Global system settings: authenticated users read live, admins update
+    match /systemSettings/{settingId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    // Admin audit trail: readable and appendable by admins only (immutable once written)
+    match /adminAuditLogs/{logId} {
+      allow read, create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    // Email OTP hashes are strictly server-only via Firebase Admin SDK
+    match /emailOtps/{email} {
+      allow read, write: if false;
+    }
+
+    // Default deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
