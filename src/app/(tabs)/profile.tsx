@@ -5,10 +5,10 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BlockerStatusCard } from '@/components/blocker/BlockerStatusCard';
+import { TermsAndConditionsModal } from '@/components/legal/TermsAndConditionsModal';
 import { AppHeader } from '@/components/ui/AppHeader';
 import { AppIcon } from '@/components/ui/AppIcon';
 import { Card } from '@/components/ui/Card';
-import { ConfirmationModal } from '@/components/ui/ConfirmationModal';
 import { Divider } from '@/components/ui/Divider';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { ScreenBackground } from '@/components/ui/ScreenBackground';
@@ -26,7 +26,6 @@ import {
 import { Layout, Radii, Spacing, Typography, type ThemeMode } from '@/constants/theme';
 import { useAnalytics } from '@/features/analytics/useAnalytics';
 import { BLOCKER_PERMISSION_DETAILS } from '@/features/app-blocker/blockerMeta';
-import { useDemoReset } from '@/hooks/useAppHydration';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import {
   openAppSystemSettings,
@@ -49,7 +48,7 @@ const DAILY_NUDGE_OPTIONS = [3, 4, 5, 6] as const;
 export default function ProfileScreen() {
   const palette = useAppTheme();
   const insets = useSafeAreaInsets();
-  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [termsModalVisible, setTermsModalVisible] = useState(false);
 
   const user = useSettingsStore((s) => s.user);
   const preferences = useSettingsStore((s) => s.preferences);
@@ -63,7 +62,6 @@ export default function ProfileScreen() {
   const openAppInfoSettings = useBlockerStore((s) => s.openAppInfoSettings);
 
   const { summary } = useAnalytics();
-  const resetDemoData = useDemoReset();
 
   const maxDailyMins = Math.max(
     45,
@@ -77,7 +75,7 @@ export default function ProfileScreen() {
 
   const handleSignOut = async () => {
     await signOut();
-    showToast('Signed out locally.', 'info');
+    showToast('Signed out.', 'info');
     router.replace('/(auth)/login');
   };
 
@@ -118,14 +116,14 @@ export default function ProfileScreen() {
             </View>
             <View style={styles.profileCopy}>
               <Text style={[Typography.h3, { color: '#ffffff' }]}>
-                {user?.fullName ?? 'Demo Focus User'}
+                {user?.displayName ?? 'User'}
               </Text>
               <Text style={[Typography.small, { color: 'rgba(255,255,255,0.72)' }]}>
                 {user?.email ?? 'Not signed in'}
               </Text>
-              <View style={styles.demoTag}>
+              <View style={styles.accountTag}>
                 <Text style={[Typography.small, { color: '#ffffff', fontSize: 10 }]}>
-                  {user?.isDemoAccount ? 'Demo Account · Local Stage 1' : 'Local Profile · Stage 1'}
+                  {user?.emailVerified ? 'Verified Account · Firebase Sync' : 'Firebase Account'}
                 </Text>
               </View>
             </View>
@@ -631,18 +629,34 @@ export default function ProfileScreen() {
             </View>
           </View>
 
-          {/* Data & Account Actions */}
+          {/* Legal, Onboarding & Account Actions */}
           <View style={styles.actionsSection}>
+            <Card noPadding>
+              <Pressable
+                onPress={() => setTermsModalVisible(true)}
+                accessibilityRole="button"
+                accessibilityLabel="View Terms and Conditions"
+                style={styles.menuItemRow}
+              >
+                <View style={[styles.menuItemIcon, { backgroundColor: palette.sageTint }]}>
+                  <AppIcon name="shield" size={18} color={palette.accentMint} />
+                </View>
+                <View style={styles.menuItemCopy}>
+                  <Text style={[Typography.bodySemiBold, { color: palette.text }]}>
+                    Terms &amp; Conditions
+                  </Text>
+                  <Text style={[Typography.small, { color: palette.textMuted }]}>
+                    App purpose, camera privacy guarantee &amp; Firebase storage
+                  </Text>
+                </View>
+                <AppIcon name="chevron" size={18} color={palette.textMuted} />
+              </Pressable>
+            </Card>
+
             <SecondaryButton
               title="Preview Welcome Onboarding"
               icon="spark"
               onPress={() => router.push('/?preview=1')}
-              fullWidth
-            />
-            <SecondaryButton
-              title="Reset Demo Data"
-              icon="refresh"
-              onPress={() => setResetConfirmOpen(true)}
               fullWidth
             />
             <SecondaryButton
@@ -653,24 +667,15 @@ export default function ProfileScreen() {
               fullWidth
             />
             <Text style={[Typography.small, styles.versionText, { color: palette.textMuted }]}>
-              ProcrastiStop Stage 1 · Local Persistence Prototype
+              ProcrastiStop · Live Firebase Cloud Sync
             </Text>
           </View>
         </View>
       </ScrollView>
 
-      <ConfirmationModal
-        visible={resetConfirmOpen}
-        title="Reset demo data?"
-        description="This clears local AsyncStorage edits for tasks, focus sessions, blocked apps, and settings, then re-seeds fresh demo records."
-        confirmLabel="Reset data"
-        destructive
-        icon="refresh"
-        onCancel={() => setResetConfirmOpen(false)}
-        onConfirm={() => {
-          setResetConfirmOpen(false);
-          void resetDemoData();
-        }}
+      <TermsAndConditionsModal
+        visible={termsModalVisible}
+        onClose={() => setTermsModalVisible(false)}
       />
     </ScreenBackground>
   );
@@ -705,7 +710,7 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: 2,
   },
-  demoTag: {
+  accountTag: {
     marginTop: 4,
     alignSelf: 'flex-start',
     paddingHorizontal: 8,
@@ -880,6 +885,24 @@ const styles = StyleSheet.create({
   actionsSection: {
     marginTop: Spacing.xxl,
     gap: Spacing.md,
+  },
+  menuItemRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.md,
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: Spacing.md + 2,
+  },
+  menuItemIcon: {
+    width: 38,
+    height: 38,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  menuItemCopy: {
+    flex: 1,
+    gap: 2,
   },
   versionText: {
     textAlign: 'center',
