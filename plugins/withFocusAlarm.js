@@ -273,10 +273,16 @@ object FocusNativeBlockOverlay {
       if (!isShowing) return
       if (
         !FocusSessionForegroundService.isSessionRunning ||
-        FocusSessionForegroundService.isSessionPaused ||
         !FocusAppBlockerEngine.isBlockingActive
       ) {
         dismiss()
+        return
+      }
+      if (FocusSessionForegroundService.isSessionPaused) {
+        val pauseEndMs = FocusSessionForegroundService.pauseEndTimestampMs
+        val pauseRemSec = if (pauseEndMs > 0L) ((pauseEndMs - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(0) else 0
+        countdownView?.text = String.format(Locale.US, "%02d:%02d", pauseRemSec / 60, pauseRemSec % 60)
+        mainHandler.postDelayed(this, 1000L)
         return
       }
       val endMs = FocusAppBlockerEngine.sessionEndTimestampMs
@@ -479,16 +485,21 @@ object FocusNativeBlockOverlay {
         background = timerBoxBg
         setPadding(dp(appCtx, 16), dp(appCtx, 14), dp(appCtx, 16), dp(appCtx, 14))
       }
+      val isBreakPaused = FocusSessionForegroundService.isSessionPaused
       val timerCaption = TextView(appCtx).apply {
-        text = "REMAINING FOCUS TIME"
+        text = if (isBreakPaused) "BREAK ACTIVE — APPS STAY BLOCKED" else "REMAINING FOCUS TIME"
         setTextColor(Color.parseColor("#7CA396"))
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         letterSpacing = 0.08f
         gravity = Gravity.CENTER
       }
-      val endMs = FocusAppBlockerEngine.sessionEndTimestampMs
-      val initRem = if (endMs > 0L) ((endMs - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(0) else 0
+      val targetEndMs = if (isBreakPaused) {
+        FocusSessionForegroundService.pauseEndTimestampMs
+      } else {
+        FocusAppBlockerEngine.sessionEndTimestampMs
+      }
+      val initRem = if (targetEndMs > 0L) ((targetEndMs - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(0) else 0
       val timerValue = TextView(appCtx).apply {
         text = String.format(Locale.US, "%02d:%02d", initRem / 60, initRem % 60)
         setTextColor(Color.parseColor("#4ADE80"))
@@ -849,8 +860,7 @@ object FocusAppBlockerEngine {
     if (
       !isBlockingActive ||
       blockedPackages.isEmpty() ||
-      !FocusSessionForegroundService.isSessionRunning ||
-      FocusSessionForegroundService.isSessionPaused
+      !FocusSessionForegroundService.isSessionRunning
     ) {
       if (FocusNativeBlockOverlay.isShowing) {
         FocusNativeBlockOverlay.dismiss()
@@ -903,8 +913,7 @@ object FocusAppBlockerEngine {
   fun interceptIfBlocked(context: Context, foregroundPkg: String, scheme: String) {
     if (
       !isBlockingActive ||
-      !FocusSessionForegroundService.isSessionRunning ||
-      FocusSessionForegroundService.isSessionPaused
+      !FocusSessionForegroundService.isSessionRunning
     ) {
       return
     }
@@ -1003,6 +1012,7 @@ class FocusSessionForegroundService : Service() {
   companion object {
     @Volatile var isSessionRunning: Boolean = false
     @Volatile var isSessionPaused: Boolean = false
+    @Volatile var pauseEndTimestampMs: Long = 0L
 
     const val CHANNEL_ID = "procrastistop-live-timer"
     const val ALERT_CHANNEL_ID = "procrastistop-reminders"
@@ -1068,7 +1078,7 @@ class FocusSessionForegroundService : Service() {
 
   private val blockerPollRunnable = object : Runnable {
     override fun run() {
-      if (!isTrackingActive || isPaused) return
+      if (!isTrackingActive) return
       FocusAppBlockerEngine.pollForegroundAndIntercept(applicationContext, "${scheme}")
       handler.postDelayed(this, BLOCKER_POLL_INTERVAL_MS)
     }
@@ -1106,6 +1116,7 @@ class FocusSessionForegroundService : Service() {
         awaySinceMs = 0L
         isSessionRunning = true
         isSessionPaused = false
+        pauseEndTimestampMs = 0L
 
         try {
           val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -1127,11 +1138,13 @@ class FocusSessionForegroundService : Service() {
         if (isTrackingActive) {
           isPaused = true
           isSessionPaused = true
+          pauseEndTimestampMs = System.currentTimeMillis() + 5L * 60L * 1000L
           awaySinceMs = 0L
-          FocusNativeBlockOverlay.dismiss()
           pausedRemainingSeconds = intent.getIntExtra(EXTRA_REMAINING_SECONDS, 0).coerceAtLeast(0)
           handler.removeCallbacks(tickRunnable)
+          // Version 11 Feature 1: Keep App Blocking strictly ACTIVE during the 5-minute break
           handler.removeCallbacks(blockerPollRunnable)
+          handler.postDelayed(blockerPollRunnable, BLOCKER_POLL_INTERVAL_MS)
           val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
           nm.notify(NOTIFICATION_ID, buildLiveNotification(pausedRemainingSeconds, true))
         }
@@ -1312,6 +1325,7 @@ class FocusSessionForegroundService : Service() {
     awaySinceMs = 0L
     isSessionRunning = false
     isSessionPaused = false
+    pauseEndTimestampMs = 0L
     FocusAppBlockerEngine.clear()
     FocusExitLockController.releaseLock(applicationContext, null)
     handler.removeCallbacks(tickRunnable)
@@ -1328,6 +1342,7 @@ class FocusSessionForegroundService : Service() {
   override fun onDestroy() {
     isSessionRunning = false
     isSessionPaused = false
+    pauseEndTimestampMs = 0L
     awaySinceMs = 0L
     FocusAppBlockerEngine.clear()
     handler.removeCallbacks(tickRunnable)
@@ -2698,6 +2713,7 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.app.AlarmManager
 import android.app.Application
+import android.app.KeyguardManager
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Canvas
@@ -2705,6 +2721,7 @@ import android.util.Base64
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -2996,14 +3013,16 @@ object FocusExitLockController {
 
   private fun setAlarmWindowFlagsImmediate(activity: Activity) {
     try {
+      // Version 11 Fix 3: Keep screen brightly awake during alarm scan and handoff to Active Focus
+      activity.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
         activity.setShowWhenLocked(true)
         activity.setTurnScreenOn(true)
       } else {
         @Suppress("DEPRECATION")
         activity.window?.addFlags(
-          android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-            android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+          WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
         )
       }
     } catch (_: Throwable) {
@@ -3012,17 +3031,35 @@ object FocusExitLockController {
 
   private fun clearAlarmWindowFlagsImmediate(activity: Activity) {
     try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-        activity.setShowWhenLocked(false)
-        activity.setTurnScreenOn(false)
-      } else {
-        @Suppress("DEPRECATION")
-        activity.window?.clearFlags(
-          android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-            android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-        )
+      // Version 11 Fix 3: NEVER call setTurnScreenOn(false) or clear FLAG_KEEP_SCREEN_ON upon scan verification,
+      // and avoid clearing showWhenLocked while keyguard is locked so Android never turns off / locks the screen
+      // right as the user transitions from AI Camera Gate into Active Focus Timer.
+      val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+      val isKeyguardLocked = km?.isKeyguardLocked == true
+      if (!isKeyguardLocked) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+          activity.setShowWhenLocked(false)
+        } else {
+          @Suppress("DEPRECATION")
+          activity.window?.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+        }
       }
     } catch (_: Throwable) {
+    }
+  }
+
+  fun setKeepScreenOn(activity: Activity?, keepAwake: Boolean) {
+    val act = activity ?: currentActivityRef?.get() ?: return
+    if (act.isFinishing || act.isDestroyed) return
+    act.runOnUiThread {
+      try {
+        if (keepAwake) {
+          act.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+          act.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+      } catch (_: Throwable) {
+      }
     }
   }
 
@@ -3326,6 +3363,16 @@ class FocusExitLockModule(
     FocusExitLockController.suppressUntilElapsedMs =
       SystemClock.elapsedRealtime() + durationMs.toLong().coerceAtLeast(1_000L)
     promise.resolve(true)
+  }
+
+  @ReactMethod
+  fun setKeepScreenOn(keepAwake: Boolean, promise: Promise) {
+    try {
+      FocusExitLockController.setKeepScreenOn(reactContext.currentActivity, keepAwake)
+      promise.resolve(true)
+    } catch (_: Exception) {
+      promise.resolve(false)
+    }
   }
 }
 
@@ -4338,6 +4385,8 @@ module.exports = function withFocusAlarm(config) {
             '      setIntent(Intent())',
             '      return',
             '    }',
+            '    if (FocusExitLockController.isAlarmGateIntent(intent)) {',
+              '    }',
             '    FocusExitLockController.markAlarmTokenHandled(applicationContext, intent)',
             '    setIntent(intent)',
             '    super.onNewIntent(intent)',

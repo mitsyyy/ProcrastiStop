@@ -31,6 +31,8 @@ interface BlockerState {
   activeBlockedAppModal: ActiveBlockedModalState | null;
 
   hydrateBlocker: () => Promise<void>;
+  applyBlockerFromSnapshot: (rawSettings: BlockedAppSettings) => void;
+  resetBlocker: () => void;
   loadInstalledApps: (force?: boolean) => Promise<InstalledAppInfo[]>;
   refreshPermissions: () => Promise<BlockerPermissionsState>;
   openAppInfoSettings: () => Promise<boolean>;
@@ -55,7 +57,7 @@ const DEFAULT_SETTINGS: BlockedAppSettings = {
 
 /**
  * Reconciles persisted selectedApps with real installed apps on the user's device:
- * - Filters out uninstalled mock seed apps on real Android builds so only apps the user
+ * - Filters out uninstalled packages on real Android builds so only apps the user
  *   actually has on their phone appear.
  * - Enriches saved selections with live displayName, iconUri, and StayFree category.
  */
@@ -79,7 +81,7 @@ function reconcileSelectedWithInstalled(
     if (!item?.packageName || seen.has(item.packageName)) continue;
     const match = byPkg.get(item.packageName);
     if (isNativeAndroid && !match) {
-      // Drop hardcoded mock seed packages that aren't installed on this phone
+      // Drop saved packages that are not installed on this device
       continue;
     }
     seen.add(item.packageName);
@@ -138,6 +140,33 @@ export const useBlockerStore = create<BlockerState>((set, get) => ({
     } catch {
       set({ loading: false, loadingApps: false });
     }
+  },
+
+  applyBlockerFromSnapshot: (rawSettings) => {
+    const isNativeAndroid = blockerBridge.isNativeModuleAvailable();
+    const installedApps = get().installedApps;
+    const reconciledApps = reconcileSelectedWithInstalled(
+      rawSettings.selectedApps ?? [],
+      installedApps,
+      isNativeAndroid,
+    );
+    set({
+      settings: {
+        ...rawSettings,
+        selectedApps: reconciledApps,
+      },
+    });
+  },
+
+  resetBlocker: () => {
+    void blockerBridge.deactivateBlocker();
+    set({
+      settings: DEFAULT_SETTINGS,
+      runtimeStatus: 'inactive',
+      statusMessage: 'App blocker ready.',
+      activeBlockedAppModal: null,
+      loading: false,
+    });
   },
 
   loadInstalledApps: async (force = false) => {
@@ -320,22 +349,30 @@ export const useBlockerStore = create<BlockerState>((set, get) => ({
       .filter((app) => app.selected)
       .map((app) => app.packageName);
 
+    // Version 11 Guardrail: Keep App Blocking strictly ACTIVE during BOTH 'active' AND 'paused'
+    // so pausing for 5 minutes is never a free pass to open TikTok/Instagram.
     if (
-      sessionStatus === 'active' &&
+      (sessionStatus === 'active' || sessionStatus === 'paused') &&
       settings.enabled &&
       settings.blockDuringFocus &&
       activePackages.length > 0
     ) {
       const res = await blockerBridge.activateBlocker(activePackages, settings.allowEmergencyExit);
-      set({ runtimeStatus: res.runtimeStatus, statusMessage: res.message });
+      set({
+        runtimeStatus: res.runtimeStatus,
+        statusMessage:
+          sessionStatus === 'paused'
+            ? 'App blocking stays active during your 5-minute break.'
+            : res.message,
+      });
       return;
     }
 
-    if (sessionStatus === 'paused' || sessionStatus === 'checkpoint') {
+    if (sessionStatus === 'checkpoint') {
       const runtimeStatus = await blockerBridge.pauseBlocker();
       set({
         runtimeStatus,
-        statusMessage: 'App blocking paused while focus timer is paused.',
+        statusMessage: 'App blocking paused during workspace camera check.',
       });
       return;
     }
