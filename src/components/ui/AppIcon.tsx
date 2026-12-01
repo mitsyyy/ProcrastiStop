@@ -28,6 +28,7 @@ export type AppIconName =
   | 'logout'
   | 'mail'
   | 'eye'
+  | 'eyeOff'
   | 'briefcase'
   | 'book'
   | 'phone'
@@ -186,6 +187,15 @@ function renderPaths(name: AppIconName, color: string, strokeWidth: number): Rea
         <>
           <Path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z" {...common} />
           <Circle cx="12" cy="12" r="2.5" {...common} />
+        </>
+      );
+    case 'eyeOff':
+      return (
+        <>
+          <Path d="M10.6 6.2A10.7 10.7 0 0 1 12 6c6.5 0 10 6 10 6a17.6 17.6 0 0 1-3.1 3.7" {...common} />
+          <Path d="M6.6 6.6A17.2 17.2 0 0 0 2 12s3.5 6 10 6a10.4 10.4 0 0 0 5.4-1.5" {...common} />
+          <Path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" {...common} />
+          <Path d="m3 3 18 18" {...common} />
         </>
       );
     case 'briefcase':
