@@ -191,6 +191,20 @@ export default function RegisterScreen() {
                   if (submitError) setSubmitError(undefined);
                 }}
                 secureTextEntry={hidePassword}
+                rightAccessory={
+                  <Pressable
+                    onPress={() => setHidePassword((v) => !v)}
+                    hitSlop={10}
+                    accessibilityRole="button"
+                    accessibilityLabel={hidePassword ? 'Show password' : 'Hide password'}
+                  >
+                    <AppIcon
+                      name={hidePassword ? 'eye' : 'eyeOff'}
+                      size={19}
+                      color={palette.textMuted}
+                    />
+                  </Pressable>
+                }
                 error={submitted && !passwordCheck.valid ? passwordCheck.error : undefined}
               />
 
@@ -204,6 +218,22 @@ export default function RegisterScreen() {
                   if (submitError) setSubmitError(undefined);
                 }}
                 secureTextEntry={hideConfirmPassword}
+                rightAccessory={
+                  <Pressable
+                    onPress={() => setHideConfirmPassword((v) => !v)}
+                    hitSlop={10}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      hideConfirmPassword ? 'Show confirm password' : 'Hide confirm password'
+                    }
+                  >
+                    <AppIcon
+                      name={hideConfirmPassword ? 'eye' : 'eyeOff'}
+                      size={19}
+                      color={palette.textMuted}
+                    />
+                  </Pressable>
+                }
                 error={confirmError}
               />
 

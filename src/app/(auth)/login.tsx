@@ -167,12 +167,25 @@ export default function LoginScreen() {
                     if (authError) setAuthError(undefined);
                   }}
                   secureTextEntry={hidePassword}
+                  rightAccessory={
+                    <Pressable
+                      onPress={() => setHidePassword((v) => !v)}
+                      hitSlop={10}
+                      accessibilityRole="button"
+                      accessibilityLabel={hidePassword ? 'Show password' : 'Hide password'}
+                    >
+                      <AppIcon
+                        name={hidePassword ? 'eye' : 'eyeOff'}
+                        size={19}
+                        color={palette.textMuted}
+                      />
+                    </Pressable>
+                  }
                   error={
                     authError ?? (submitted && !passwordCheck.valid ? passwordCheck.error : undefined)
                   }
                 />
 
-                <Pressable onPress={() => setHidePassword((v) => !v)} style={styles.forgotLink} hitSlop={8}><Text style={[Typography.small, { color: palette.accentMint }]}>{hidePassword ? 'Show password' : 'Hide password'}</Text></Pressable>
               </View>
 
               <PrimaryButton
