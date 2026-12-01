@@ -1,5 +1,18 @@
+import * as Haptics from 'expo-haptics';
+import { Platform } from 'react-native';
 import { create } from 'zustand';
 
+import {
+  getFirstMidCheckpointElapsedSeconds,
+  getNextMidCheckpointElapsedSeconds,
+  MID_SESSION_GRACE_WINDOW_SECONDS,
+  MID_SESSION_MIN_DURATION_MINUTES,
+} from '@/features/focus/midSessionPolicy';
+import {
+  getMaxPausesAllowed,
+  getPauseLockoutRemainingSeconds,
+  PAUSE_MAX_DURATION_SECONDS,
+} from '@/features/focus/pausePolicy';
 import {
   AWAY_ABANDON_TIMEOUT_MS,
   canSkipAndRescheduleTask,
@@ -8,6 +21,7 @@ import {
   SKIP_RESCHEDULE_DELAY_MS,
 } from '@/features/tasks/antiProcrastinationScheduler';
 import { focusRepository } from '@/repositories/focusRepository';
+import { getCurrentAuthUid } from '@/services/firebase/authService';
 import {
   computeActualFocusSeconds,
   computeRemainingSeconds,
@@ -26,7 +40,10 @@ import {
   cancelScheduledNotification,
   clearStaleLastNotificationResponse,
   dismissDeliveredNotifications,
+  fireMidSessionChimeNotification,
+  firePauseExpiredImmediateNotification,
   scheduleFocusCompletionNotification,
+  schedulePauseEscalationNotifications,
 } from '@/services/notifications/notificationService';
 import { useBlockerStore } from '@/store/blockerStore';
 import { useSettingsStore } from '@/store/settingsStore';
@@ -40,6 +57,18 @@ interface StartSessionParams {
   checkpointEnabled: boolean;
 }
 
+export interface PausedTimeoutMeta {
+  taskId: string | null;
+  taskTitle: string;
+  remainingMinutes: number;
+}
+
+export type PauseAttemptResult =
+  | { ok: true }
+  | { ok: false; reason: 'lockout'; unlockInSeconds: number }
+  | { ok: false; reason: 'limit'; maxPauses: number }
+  | { ok: false; reason: 'inactive' };
+
 interface FocusState {
   sessions: FocusSession[];
   checkpoints: CheckpointRecord[];
@@ -48,24 +77,41 @@ interface FocusState {
   remainingSeconds: number;
   checkpointTriggered: boolean;
   completionNotificationId: string | null;
+  pauseExpiresAtMs: number | null;
+  pauseRemainingSeconds: number;
+  pauseWarningNotificationId: string | null;
+  pauseExpiredNotificationId: string | null;
+  lastPausedTimeoutMeta: PausedTimeoutMeta | null;
+  midCheckpointNextAtSeconds: number | null;
+  midCheckpointGraceEndsAtMs: number | null;
+  midCheckpointGraceRemainingSeconds: number;
+  midCheckpointStatus: 'idle' | 'pending' | 'passed' | 'missed';
   lastCompletedSession: FocusSession | null;
   lastSkippedRescheduledAt: string | null;
   loading: boolean;
   error: string | null;
 
+  setSessionsFromSnapshot: (sessions: FocusSession[]) => void;
+  setCheckpointsFromSnapshot: (checkpoints: CheckpointRecord[]) => void;
+  resetFocus: () => void;
   hydrateFocus: () => Promise<void>;
   startSession: (params: StartSessionParams) => Promise<FocusSession>;
-  tickDisplay: () => Promise<'completed' | 'ticking' | 'idle'>;
+  tickDisplay: () => Promise<'completed' | 'pause_expired' | 'ticking' | 'idle'>;
   markAppBackgrounded: () => Promise<void>;
   markAppForegrounded: () => Promise<void>;
-  pauseSession: () => Promise<void>;
+  pauseSession: () => Promise<PauseAttemptResult>;
   resumeSession: () => Promise<void>;
+  expirePausedSession: (fireNotification?: boolean) => Promise<FocusSession | null>;
   enterCheckpoint: () => Promise<void>;
   recordCheckpointResult: (input: {
     detectedObjects: string[];
     verificationResult: 'passed' | 'failed';
     confidence: number;
   }) => Promise<CheckpointRecord | null>;
+  recordMidCheckpointResult: (
+    passed: boolean,
+    details?: { detectedObjects: string[]; confidence: number },
+  ) => Promise<void>;
   exitCheckpointToActive: () => Promise<void>;
   recordInterruption: () => Promise<void>;
   completeSession: () => Promise<FocusSession | null>;
@@ -126,20 +172,84 @@ export const useFocusStore = create<FocusState>((set, get) => ({
   remainingSeconds: 0,
   checkpointTriggered: false,
   completionNotificationId: null,
+  pauseExpiresAtMs: null,
+  pauseRemainingSeconds: 0,
+  pauseWarningNotificationId: null,
+  pauseExpiredNotificationId: null,
+  lastPausedTimeoutMeta: null,
+  midCheckpointNextAtSeconds: null,
+  midCheckpointGraceEndsAtMs: null,
+  midCheckpointGraceRemainingSeconds: 0,
+  midCheckpointStatus: 'idle',
   lastCompletedSession: null,
   lastSkippedRescheduledAt: null,
   loading: false,
   error: null,
 
+  setSessionsFromSnapshot: (sessions) => set({ sessions, loading: false, error: null }),
+
+  setCheckpointsFromSnapshot: (checkpoints) => set({ checkpoints }),
+
+  resetFocus: () => {
+    void sessionPersistence.clear();
+    set({
+      sessions: [],
+      checkpoints: [],
+      activeSession: null,
+      endTimestampMs: null,
+      remainingSeconds: 0,
+      checkpointTriggered: false,
+      completionNotificationId: null,
+      pauseExpiresAtMs: null,
+      pauseRemainingSeconds: 0,
+      pauseWarningNotificationId: null,
+      pauseExpiredNotificationId: null,
+      lastPausedTimeoutMeta: null,
+      midCheckpointNextAtSeconds: null,
+      midCheckpointGraceEndsAtMs: null,
+      midCheckpointGraceRemainingSeconds: 0,
+      midCheckpointStatus: 'idle',
+      lastCompletedSession: null,
+      lastSkippedRescheduledAt: null,
+      loading: false,
+      error: null,
+    });
+  },
+
   hydrateFocus: async () => {
+    const uid = getCurrentAuthUid();
+    if (!uid) {
+      set({
+        sessions: [],
+        checkpoints: [],
+        activeSession: null,
+        endTimestampMs: null,
+        remainingSeconds: 0,
+        checkpointTriggered: false,
+        completionNotificationId: null,
+        loading: false,
+        error: null,
+      });
+      return;
+    }
+
     set({ loading: true, error: null });
     try {
-      const [sessions, checkpoints, persisted, swipeKillEvent] = await Promise.all([
+      const [sessions, checkpoints, persistedRaw, swipeKillEvent] = await Promise.all([
         focusRepository.getSessions(),
         focusRepository.getCheckpoints(),
         sessionPersistence.load(),
         consumePendingSwipeKillEvent(),
       ]);
+
+      // Ignore locally cached active session if it belonged to a different account
+      const persisted =
+        persistedRaw && (!persistedRaw.session.ownerUid || persistedRaw.session.ownerUid === uid)
+          ? persistedRaw
+          : null;
+      if (persistedRaw && !persisted) {
+        await sessionPersistence.clear();
+      }
 
       // 1. Handle native termination events: swipe-kill (onTaskRemoved) OR 5-minute away timeout
       if (swipeKillEvent) {
@@ -245,6 +355,14 @@ export const useFocusStore = create<FocusState>((set, get) => ({
         checkpointTriggered,
         completionNotificationId = null,
         awaySinceMs = null,
+        pauseExpiresAtMs = null,
+        pauseWarningNotificationId = null,
+        pauseExpiredNotificationId = null,
+        midCheckpointNextAtSeconds = getFirstMidCheckpointElapsedSeconds(
+          session.plannedDurationMinutes,
+        ),
+        midCheckpointGraceEndsAtMs = null,
+        midCheckpointStatus = 'idle',
       } = persisted;
 
       if (session.status === 'active' && endTimestampMs !== null) {
@@ -309,6 +427,12 @@ export const useFocusStore = create<FocusState>((set, get) => ({
             remainingSeconds: 0,
             checkpointTriggered: false,
             completionNotificationId: null,
+            pauseExpiresAtMs: null,
+            pauseRemainingSeconds: 0,
+            midCheckpointNextAtSeconds: null,
+            midCheckpointGraceEndsAtMs: null,
+            midCheckpointGraceRemainingSeconds: 0,
+            midCheckpointStatus: 'idle',
             lastCompletedSession: skippedSession,
             lastSkippedRescheduledAt: rescheduledAtIso,
             loading: false,
@@ -338,6 +462,12 @@ export const useFocusStore = create<FocusState>((set, get) => ({
             remainingSeconds: 0,
             checkpointTriggered: false,
             completionNotificationId: null,
+            pauseExpiresAtMs: null,
+            pauseRemainingSeconds: 0,
+            midCheckpointNextAtSeconds: null,
+            midCheckpointGraceEndsAtMs: null,
+            midCheckpointGraceRemainingSeconds: 0,
+            midCheckpointStatus: 'idle',
             lastCompletedSession: completedSession,
             loading: false,
           });
@@ -345,18 +475,41 @@ export const useFocusStore = create<FocusState>((set, get) => ({
         }
 
         const updatedActual = computeActualFocusSeconds(session, recalculated);
-        const hydratedSession: FocusSession = {
+        let hydratedSession: FocusSession = {
           ...session,
           actualFocusSeconds: updatedActual,
         };
 
-        if (awaySinceMs) {
+        // Reconcile any mid-session 2-min grace window that expired while backgrounded (never stops timer!)
+        let nextMidAt = midCheckpointNextAtSeconds;
+        let nextGraceEnd = midCheckpointGraceEndsAtMs;
+        let nextMidStatus = midCheckpointStatus;
+
+        if (nextGraceEnd !== null && nowMs >= nextGraceEnd) {
+          hydratedSession = await focusRepository.updateSession(hydratedSession.id, {
+            midCheckpointPassed: false,
+          });
+          nextMidAt =
+            nextMidAt !== null
+              ? getNextMidCheckpointElapsedSeconds(nextMidAt, hydratedSession.plannedDurationMinutes)
+              : null;
+          nextGraceEnd = null;
+          nextMidStatus = 'missed';
+        }
+
+        const graceRemaining =
+          nextGraceEnd !== null ? Math.max(0, Math.ceil((nextGraceEnd - nowMs) / 1000)) : 0;
+
+        if (awaySinceMs || nextGraceEnd !== midCheckpointGraceEndsAtMs) {
           await sessionPersistence.save({
             ...persisted,
             session: hydratedSession,
             remainingSeconds: recalculated,
             lastSavedAtMs: nowMs,
             awaySinceMs: null,
+            midCheckpointNextAtSeconds: nextMidAt,
+            midCheckpointGraceEndsAtMs: nextGraceEnd,
+            midCheckpointStatus: nextMidStatus,
           });
         }
 
@@ -380,11 +533,79 @@ export const useFocusStore = create<FocusState>((set, get) => ({
           remainingSeconds: recalculated,
           checkpointTriggered,
           completionNotificationId,
+          pauseExpiresAtMs: null,
+          pauseRemainingSeconds: 0,
+          pauseWarningNotificationId: null,
+          pauseExpiredNotificationId: null,
+          midCheckpointNextAtSeconds: nextMidAt,
+          midCheckpointGraceEndsAtMs: nextGraceEnd,
+          midCheckpointGraceRemainingSeconds: graceRemaining,
+          midCheckpointStatus: nextMidStatus,
           loading: false,
         });
         await useBlockerStore.getState().syncWithSession('active');
         return;
       }
+
+      // 4. Version 11: Check if a persisted PAUSED session crossed its 05:00 pause limit
+      const nowMs = Date.now();
+      if (session.status === 'paused' && pauseExpiresAtMs !== null && nowMs >= pauseExpiresAtMs) {
+        await cancelScheduledNotification(pauseWarningNotificationId);
+        await cancelScheduledNotification(pauseExpiredNotificationId);
+        await stopLiveCountdownService();
+        const actualSeconds = computeActualFocusSeconds(session, savedRemaining);
+        const expiredSession = await focusRepository.updateSession(session.id, {
+          status: 'paused_timeout',
+          outcomeLabel: 'Incomplete / Paused Timeout',
+          endedAt: new Date(pauseExpiresAtMs).toISOString(),
+          actualFocusSeconds: actualSeconds,
+        });
+        await sessionPersistence.clear();
+        await useBlockerStore.getState().syncWithSession('paused_timeout');
+
+        if (session.taskId) {
+          const exists = useTaskStore.getState().tasks.some((t) => t.id === session.taskId);
+          if (exists) {
+            await useTaskStore.getState().updateTask(session.taskId, {
+              needsRescheduling: true,
+              rescheduledStartAt: null,
+            });
+          }
+        }
+
+        const remainingMins = Math.max(1, Math.ceil(savedRemaining / 60));
+        const refreshed = await focusRepository.getSessions();
+        set({
+          sessions: refreshed,
+          checkpoints,
+          activeSession: null,
+          endTimestampMs: null,
+          remainingSeconds: 0,
+          checkpointTriggered: false,
+          completionNotificationId: null,
+          pauseExpiresAtMs: null,
+          pauseRemainingSeconds: 0,
+          pauseWarningNotificationId: null,
+          pauseExpiredNotificationId: null,
+          lastPausedTimeoutMeta: {
+            taskId: session.taskId,
+            taskTitle: session.taskTitleSnapshot,
+            remainingMinutes: remainingMins,
+          },
+          midCheckpointNextAtSeconds: null,
+          midCheckpointGraceEndsAtMs: null,
+          midCheckpointGraceRemainingSeconds: 0,
+          midCheckpointStatus: 'idle',
+          lastCompletedSession: expiredSession,
+          loading: false,
+        });
+        return;
+      }
+
+      const pauseRemaining =
+        session.status === 'paused' && pauseExpiresAtMs !== null
+          ? Math.max(0, Math.ceil((pauseExpiresAtMs - nowMs) / 1000))
+          : 0;
 
       await pauseLiveCountdownService(savedRemaining);
       set({
@@ -395,6 +616,17 @@ export const useFocusStore = create<FocusState>((set, get) => ({
         remainingSeconds: savedRemaining,
         checkpointTriggered,
         completionNotificationId,
+        pauseExpiresAtMs: session.status === 'paused' ? pauseExpiresAtMs : null,
+        pauseRemainingSeconds: pauseRemaining,
+        pauseWarningNotificationId,
+        pauseExpiredNotificationId,
+        midCheckpointNextAtSeconds,
+        midCheckpointGraceEndsAtMs,
+        midCheckpointGraceRemainingSeconds:
+          midCheckpointGraceEndsAtMs !== null
+            ? Math.max(0, Math.ceil((midCheckpointGraceEndsAtMs - nowMs) / 1000))
+            : 0,
+        midCheckpointStatus,
         loading: false,
       });
       await useBlockerStore.getState().syncWithSession(session.status);
@@ -421,6 +653,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
     const startedAt = new Date(nowMs).toISOString();
     const totalSeconds = plannedDurationMinutes * 60;
     const endTimestampMs = nowMs + totalSeconds * 1000;
+    const firstMidAtSeconds = getFirstMidCheckpointElapsedSeconds(plannedDurationMinutes);
 
     const planned = await focusRepository.createSession({
       taskId,
@@ -453,6 +686,12 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       checkpointTriggered: false,
       completionNotificationId,
       awaySinceMs: null,
+      pauseExpiresAtMs: null,
+      pauseWarningNotificationId: null,
+      pauseExpiredNotificationId: null,
+      midCheckpointNextAtSeconds: firstMidAtSeconds,
+      midCheckpointGraceEndsAtMs: null,
+      midCheckpointStatus: 'idle',
     });
 
     const blockedPackages = getActiveBlockedAppPackages(active.taskId);
@@ -488,6 +727,15 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       remainingSeconds: totalSeconds,
       checkpointTriggered: false,
       completionNotificationId,
+      pauseExpiresAtMs: null,
+      pauseRemainingSeconds: 0,
+      pauseWarningNotificationId: null,
+      pauseExpiredNotificationId: null,
+      lastPausedTimeoutMeta: null,
+      midCheckpointNextAtSeconds: firstMidAtSeconds,
+      midCheckpointGraceEndsAtMs: null,
+      midCheckpointGraceRemainingSeconds: 0,
+      midCheckpointStatus: 'idle',
       lastCompletedSession: null,
       lastSkippedRescheduledAt: null,
     }));
@@ -499,6 +747,7 @@ export const useFocusStore = create<FocusState>((set, get) => ({
           status: 'in_progress',
           rescheduledStartAt: null,
           lastSkippedAt: null,
+          needsRescheduling: false,
         });
       }
     }
@@ -508,19 +757,48 @@ export const useFocusStore = create<FocusState>((set, get) => ({
   },
 
   tickDisplay: async () => {
-    const { activeSession, endTimestampMs, remainingSeconds } = get();
-    if (!activeSession || activeSession.status !== 'active' || endTimestampMs === null) {
+    const {
+      activeSession,
+      endTimestampMs,
+      remainingSeconds,
+      pauseExpiresAtMs,
+      pauseRemainingSeconds,
+      midCheckpointNextAtSeconds,
+      midCheckpointGraceEndsAtMs,
+      midCheckpointGraceRemainingSeconds,
+      checkpointTriggered,
+      completionNotificationId,
+    } = get();
+
+    if (!activeSession) return 'idle';
+    const nowMs = Date.now();
+
+    // Version 11 Feature 1: Authoritative 05:00 pause break countdown
+    if (activeSession.status === 'paused' && pauseExpiresAtMs !== null) {
+      const nextPauseRemaining = Math.max(0, Math.ceil((pauseExpiresAtMs - nowMs) / 1000));
+      if (nextPauseRemaining <= 0) {
+        await get().expirePausedSession(true);
+        return 'pause_expired';
+      }
+      if (nextPauseRemaining !== pauseRemainingSeconds) {
+        set({ pauseRemainingSeconds: nextPauseRemaining });
+      }
+      return 'ticking';
+    }
+
+    if (activeSession.status !== 'active' || endTimestampMs === null) {
       return 'idle';
     }
 
-    const nextRemaining = computeRemainingSeconds(endTimestampMs, remainingSeconds);
+    const nextRemaining = computeRemainingSeconds(endTimestampMs, remainingSeconds, nowMs);
     if (nextRemaining <= 0) {
       await get().completeSession();
       return 'completed';
     }
 
+    const actualFocusSeconds = computeActualFocusSeconds(activeSession, nextRemaining);
+
     if (nextRemaining !== remainingSeconds) {
-      const actualFocusSeconds = computeActualFocusSeconds(activeSession, nextRemaining);
       set({
         remainingSeconds: nextRemaining,
         activeSession: {
@@ -529,6 +807,48 @@ export const useFocusStore = create<FocusState>((set, get) => ({
         },
       });
     }
+
+    // Version 11 Feature 2: Threshold-Based Mid-Session AI Camera Checkpoint (>= 90 min only)
+    if (activeSession.plannedDurationMinutes >= MID_SESSION_MIN_DURATION_MINUTES) {
+      if (midCheckpointGraceEndsAtMs !== null) {
+        const nextGrace = Math.max(0, Math.ceil((midCheckpointGraceEndsAtMs - nowMs) / 1000));
+        if (nextGrace <= 0) {
+          // 2-minute window expired without verification -> log midCheckpointPassed: false & CONTINUE timer!
+          await get().recordMidCheckpointResult(false);
+        } else if (nextGrace !== midCheckpointGraceRemainingSeconds) {
+          set({ midCheckpointGraceRemainingSeconds: nextGrace });
+        }
+      } else if (
+        midCheckpointNextAtSeconds !== null &&
+        actualFocusSeconds >= midCheckpointNextAtSeconds
+      ) {
+        const graceEndsAtMs = nowMs + MID_SESSION_GRACE_WINDOW_SECONDS * 1000;
+        if (Platform.OS !== 'web') {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+        }
+        void fireMidSessionChimeNotification(activeSession.taskTitleSnapshot);
+
+        await sessionPersistence.save({
+          session: { ...activeSession, actualFocusSeconds },
+          endTimestampMs,
+          remainingSeconds: nextRemaining,
+          lastSavedAtMs: nowMs,
+          checkpointTriggered,
+          completionNotificationId,
+          awaySinceMs: null,
+          midCheckpointNextAtSeconds,
+          midCheckpointGraceEndsAtMs: graceEndsAtMs,
+          midCheckpointStatus: 'pending',
+        });
+
+        set({
+          midCheckpointGraceEndsAtMs: graceEndsAtMs,
+          midCheckpointGraceRemainingSeconds: MID_SESSION_GRACE_WINDOW_SECONDS,
+          midCheckpointStatus: 'pending',
+        });
+      }
+    }
+
     return 'ticking';
   },
 
@@ -539,6 +859,9 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       remainingSeconds,
       checkpointTriggered,
       completionNotificationId,
+      midCheckpointNextAtSeconds,
+      midCheckpointGraceEndsAtMs,
+      midCheckpointStatus,
     } = get();
     if (!activeSession || activeSession.status !== 'active' || endTimestampMs === null) {
       return;
@@ -556,6 +879,9 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       checkpointTriggered,
       completionNotificationId,
       awaySinceMs,
+      midCheckpointNextAtSeconds,
+      midCheckpointGraceEndsAtMs,
+      midCheckpointStatus,
     });
     await notifyAppBackgrounded();
   },
@@ -571,19 +897,46 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       remainingSeconds,
       checkpointTriggered,
       completionNotificationId,
+      midCheckpointNextAtSeconds,
+      midCheckpointGraceEndsAtMs,
+      midCheckpointStatus,
     } = get();
-    if (!activeSession || activeSession.status !== 'active') return;
-
-    await cancelScheduledNotification(completionNotificationId);
+    if (!activeSession || activeSession.status !== 'active') {
+      return { ok: false, reason: 'inactive' };
+    }
 
     const nowMs = Date.now();
     const preciseRemaining = computeRemainingSeconds(endTimestampMs, remainingSeconds, nowMs);
     const actualFocusSeconds = computeActualFocusSeconds(activeSession, preciseRemaining);
 
+    // Version 11 Feature 1: 5-Minute Initial Lockout (elapsedSeconds >= 300)
+    const unlockInSeconds = getPauseLockoutRemainingSeconds(actualFocusSeconds);
+    if (unlockInSeconds > 0) {
+      return { ok: false, reason: 'lockout', unlockInSeconds };
+    }
+
+    // Version 11 Feature 1: Duration-Based Scaled Pause Allowance
+    const maxPauses = getMaxPausesAllowed(activeSession.plannedDurationMinutes);
+    if (activeSession.pauseCount >= maxPauses) {
+      return { ok: false, reason: 'limit', maxPauses };
+    }
+
+    await cancelScheduledNotification(completionNotificationId);
+
+    const pauseExpiresAtMs = nowMs + PAUSE_MAX_DURATION_SECONDS * 1000;
+    const remainingMinutes = Math.max(1, Math.ceil(preciseRemaining / 60));
+
     const updated = await focusRepository.updateSession(activeSession.id, {
       status: 'paused',
       pauseCount: activeSession.pauseCount + 1,
       actualFocusSeconds,
+    });
+
+    const { warningId, expiredId } = await schedulePauseEscalationNotifications({
+      taskId: updated.taskId,
+      taskTitle: updated.taskTitleSnapshot,
+      remainingMinutes,
+      pauseStartedAtMs: nowMs,
     });
 
     await sessionPersistence.save({
@@ -594,6 +947,12 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       checkpointTriggered,
       completionNotificationId: null,
       awaySinceMs: null,
+      pauseExpiresAtMs,
+      pauseWarningNotificationId: warningId,
+      pauseExpiredNotificationId: expiredId,
+      midCheckpointNextAtSeconds,
+      midCheckpointGraceEndsAtMs,
+      midCheckpointStatus,
     });
 
     await pauseLiveCountdownService(preciseRemaining);
@@ -603,14 +962,29 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       endTimestampMs: null,
       remainingSeconds: preciseRemaining,
       completionNotificationId: null,
+      pauseExpiresAtMs,
+      pauseRemainingSeconds: PAUSE_MAX_DURATION_SECONDS,
+      pauseWarningNotificationId: warningId,
+      pauseExpiredNotificationId: expiredId,
       sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
     }));
 
+    // Keep App Blocking ACTIVE during the 5-minute break!
     await useBlockerStore.getState().syncWithSession('paused');
+    return { ok: true };
   },
 
   resumeSession: async () => {
-    const { activeSession, remainingSeconds, checkpointTriggered } = get();
+    const {
+      activeSession,
+      remainingSeconds,
+      checkpointTriggered,
+      pauseWarningNotificationId,
+      pauseExpiredNotificationId,
+      midCheckpointNextAtSeconds,
+      midCheckpointGraceEndsAtMs,
+      midCheckpointStatus,
+    } = get();
     if (
       !activeSession ||
       (activeSession.status !== 'paused' && activeSession.status !== 'checkpoint')
@@ -618,6 +992,8 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       return;
     }
 
+    await cancelScheduledNotification(pauseWarningNotificationId);
+    await cancelScheduledNotification(pauseExpiredNotificationId);
     await disableAlarmExitLock();
     await dismissDeliveredNotifications();
 
@@ -642,6 +1018,12 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       checkpointTriggered,
       completionNotificationId,
       awaySinceMs: null,
+      pauseExpiresAtMs: null,
+      pauseWarningNotificationId: null,
+      pauseExpiredNotificationId: null,
+      midCheckpointNextAtSeconds,
+      midCheckpointGraceEndsAtMs,
+      midCheckpointStatus,
     });
 
     await startLiveCountdownService({
@@ -660,10 +1042,166 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       endTimestampMs,
       remainingSeconds: safeRemaining,
       completionNotificationId,
+      pauseExpiresAtMs: null,
+      pauseRemainingSeconds: 0,
+      pauseWarningNotificationId: null,
+      pauseExpiredNotificationId: null,
       sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
     }));
 
     await useBlockerStore.getState().syncWithSession('active');
+  },
+
+  expirePausedSession: async (fireNotification = true) => {
+    const {
+      activeSession,
+      remainingSeconds,
+      pauseWarningNotificationId,
+      pauseExpiredNotificationId,
+    } = get();
+    if (!activeSession) return null;
+
+    await cancelScheduledNotification(pauseWarningNotificationId);
+    await cancelScheduledNotification(pauseExpiredNotificationId);
+    await disableAlarmExitLock();
+    await stopLiveCountdownService();
+
+    const nowMs = Date.now();
+    const actualFocusSeconds = computeActualFocusSeconds(activeSession, remainingSeconds);
+    const remainingMinutes = Math.max(1, Math.ceil(remainingSeconds / 60));
+
+    const expired = await focusRepository.updateSession(activeSession.id, {
+      status: 'paused_timeout',
+      outcomeLabel: 'Incomplete / Paused Timeout',
+      endedAt: new Date(nowMs).toISOString(),
+      actualFocusSeconds,
+    });
+
+    await sessionPersistence.clear();
+    await useBlockerStore.getState().syncWithSession('paused_timeout');
+
+    // Leave linked task marked "Needs Rescheduling" — never auto-start to an empty room!
+    if (activeSession.taskId) {
+      const exists = useTaskStore.getState().tasks.some((t) => t.id === activeSession.taskId);
+      if (exists) {
+        await useTaskStore.getState().updateTask(activeSession.taskId, {
+          needsRescheduling: true,
+          rescheduledStartAt: null,
+        });
+      }
+    }
+
+    if (fireNotification) {
+      await firePauseExpiredImmediateNotification({
+        taskId: activeSession.taskId,
+        taskTitle: activeSession.taskTitleSnapshot,
+        remainingMinutes,
+      });
+    }
+
+    set((state) => ({
+      sessions: state.sessions.map((s) => (s.id === expired.id ? expired : s)),
+      activeSession: null,
+      endTimestampMs: null,
+      remainingSeconds: 0,
+      checkpointTriggered: false,
+      completionNotificationId: null,
+      pauseExpiresAtMs: null,
+      pauseRemainingSeconds: 0,
+      pauseWarningNotificationId: null,
+      pauseExpiredNotificationId: null,
+      lastPausedTimeoutMeta: {
+        taskId: activeSession.taskId,
+        taskTitle: activeSession.taskTitleSnapshot,
+        remainingMinutes,
+      },
+      midCheckpointNextAtSeconds: null,
+      midCheckpointGraceEndsAtMs: null,
+      midCheckpointGraceRemainingSeconds: 0,
+      midCheckpointStatus: 'idle',
+      lastCompletedSession: expired,
+      lastSkippedRescheduledAt: null,
+    }));
+
+    return expired;
+  },
+
+  recordMidCheckpointResult: async (passed, details) => {
+    const {
+      activeSession,
+      endTimestampMs,
+      remainingSeconds,
+      completionNotificationId,
+      midCheckpointNextAtSeconds,
+    } = get();
+    if (!activeSession) return;
+
+    const nowMs = Date.now();
+    let newCheckpointRecord: CheckpointRecord | null = null;
+
+    if (passed && details) {
+      newCheckpointRecord = await focusRepository.saveCheckpoint({
+        sessionId: activeSession.id,
+        capturedAt: new Date(nowMs).toISOString(),
+        detectedObjects: details.detectedObjects,
+        verificationResult: 'passed',
+        confidence: details.confidence,
+        imagePath: null, // Privacy guarantee: never persist images
+      });
+    }
+
+    const updated = await focusRepository.updateSession(activeSession.id, {
+      midCheckpointPassed: passed,
+      ...(passed
+        ? {
+            checkpointCount: activeSession.checkpointCount + 1,
+            completedCheckpointCount: activeSession.completedCheckpointCount + 1,
+          }
+        : {}),
+    });
+
+    const nextMidAt =
+      midCheckpointNextAtSeconds !== null
+        ? getNextMidCheckpointElapsedSeconds(
+            midCheckpointNextAtSeconds,
+            activeSession.plannedDurationMinutes,
+          )
+        : null;
+
+    await sessionPersistence.save({
+      session: updated,
+      endTimestampMs,
+      remainingSeconds,
+      lastSavedAtMs: nowMs,
+      checkpointTriggered: true,
+      completionNotificationId,
+      awaySinceMs: null,
+      midCheckpointNextAtSeconds: nextMidAt,
+      midCheckpointGraceEndsAtMs: null,
+      midCheckpointStatus: passed ? 'passed' : 'missed',
+    });
+
+    set((state) => ({
+      checkpoints: newCheckpointRecord
+        ? [newCheckpointRecord, ...state.checkpoints]
+        : state.checkpoints,
+      activeSession: updated,
+      sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
+      midCheckpointNextAtSeconds: nextMidAt,
+      midCheckpointGraceEndsAtMs: null,
+      midCheckpointGraceRemainingSeconds: 0,
+      midCheckpointStatus: passed ? 'passed' : 'missed',
+    }));
+
+    if (!passed) {
+      useSettingsStore
+        .getState()
+        .showToast(
+          'Mid-session verification window expired (logged). Your focus timer continues uninterrupted.',
+          'info',
+          4000,
+        );
+    }
   },
 
   enterCheckpoint: async () => {
@@ -791,10 +1329,19 @@ export const useFocusStore = create<FocusState>((set, get) => ({
   },
 
   completeSession: async () => {
-    const { activeSession, endTimestampMs, remainingSeconds, completionNotificationId } = get();
+    const {
+      activeSession,
+      endTimestampMs,
+      remainingSeconds,
+      completionNotificationId,
+      pauseWarningNotificationId,
+      pauseExpiredNotificationId,
+    } = get();
     if (!activeSession) return null;
 
     await cancelScheduledNotification(completionNotificationId);
+    await cancelScheduledNotification(pauseWarningNotificationId);
+    await cancelScheduledNotification(pauseExpiredNotificationId);
     await disableAlarmExitLock();
     await stopLiveCountdownService();
 
@@ -821,6 +1368,15 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       remainingSeconds: 0,
       checkpointTriggered: false,
       completionNotificationId: null,
+      pauseExpiresAtMs: null,
+      pauseRemainingSeconds: 0,
+      pauseWarningNotificationId: null,
+      pauseExpiredNotificationId: null,
+      lastPausedTimeoutMeta: null,
+      midCheckpointNextAtSeconds: null,
+      midCheckpointGraceEndsAtMs: null,
+      midCheckpointGraceRemainingSeconds: 0,
+      midCheckpointStatus: 'idle',
       lastCompletedSession: completed,
       lastSkippedRescheduledAt: null,
     }));
@@ -829,7 +1385,14 @@ export const useFocusStore = create<FocusState>((set, get) => ({
   },
 
   skipSessionAndReschedule: async () => {
-    const { activeSession, endTimestampMs, remainingSeconds, completionNotificationId } = get();
+    const {
+      activeSession,
+      endTimestampMs,
+      remainingSeconds,
+      completionNotificationId,
+      pauseWarningNotificationId,
+      pauseExpiredNotificationId,
+    } = get();
     if (!activeSession) {
       return { session: null, rescheduledForIso: null, markedMissed: false };
     }
@@ -855,6 +1418,8 @@ export const useFocusStore = create<FocusState>((set, get) => ({
     }
 
     await cancelScheduledNotification(completionNotificationId);
+    await cancelScheduledNotification(pauseWarningNotificationId);
+    await cancelScheduledNotification(pauseExpiredNotificationId);
     await disableAlarmExitLock();
     await clearStaleLastNotificationResponse();
     await stopLiveCountdownService();
@@ -902,6 +1467,14 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       remainingSeconds: 0,
       checkpointTriggered: false,
       completionNotificationId: null,
+      pauseExpiresAtMs: null,
+      pauseRemainingSeconds: 0,
+      pauseWarningNotificationId: null,
+      pauseExpiredNotificationId: null,
+      midCheckpointNextAtSeconds: null,
+      midCheckpointGraceEndsAtMs: null,
+      midCheckpointGraceRemainingSeconds: 0,
+      midCheckpointStatus: 'idle',
       lastCompletedSession: resultSession,
       lastSkippedRescheduledAt: rescheduledForIso,
     }));
@@ -1024,10 +1597,19 @@ export const useFocusStore = create<FocusState>((set, get) => ({
   },
 
   cancelSession: async () => {
-    const { activeSession, endTimestampMs, remainingSeconds, completionNotificationId } = get();
+    const {
+      activeSession,
+      endTimestampMs,
+      remainingSeconds,
+      completionNotificationId,
+      pauseWarningNotificationId,
+      pauseExpiredNotificationId,
+    } = get();
     if (!activeSession) return null;
 
     await cancelScheduledNotification(completionNotificationId);
+    await cancelScheduledNotification(pauseWarningNotificationId);
+    await cancelScheduledNotification(pauseExpiredNotificationId);
     await disableAlarmExitLock();
     await stopLiveCountdownService();
 
@@ -1054,6 +1636,14 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       remainingSeconds: 0,
       checkpointTriggered: false,
       completionNotificationId: null,
+      pauseExpiresAtMs: null,
+      pauseRemainingSeconds: 0,
+      pauseWarningNotificationId: null,
+      pauseExpiredNotificationId: null,
+      midCheckpointNextAtSeconds: null,
+      midCheckpointGraceEndsAtMs: null,
+      midCheckpointGraceRemainingSeconds: 0,
+      midCheckpointStatus: 'idle',
       lastCompletedSession: cancelled,
     }));
 
@@ -1061,8 +1651,15 @@ export const useFocusStore = create<FocusState>((set, get) => ({
   },
 
   forceResetStuckSessions: async () => {
-    const { activeSession, completionNotificationId } = get();
+    const {
+      activeSession,
+      completionNotificationId,
+      pauseWarningNotificationId,
+      pauseExpiredNotificationId,
+    } = get();
     await cancelScheduledNotification(completionNotificationId);
+    await cancelScheduledNotification(pauseWarningNotificationId);
+    await cancelScheduledNotification(pauseExpiredNotificationId);
     await disableAlarmExitLock();
     await clearPendingAlarmIntent(activeSession?.taskId ?? null, 0);
     await dismissDeliveredNotifications();
@@ -1103,6 +1700,15 @@ export const useFocusStore = create<FocusState>((set, get) => ({
       remainingSeconds: 0,
       checkpointTriggered: false,
       completionNotificationId: null,
+      pauseExpiresAtMs: null,
+      pauseRemainingSeconds: 0,
+      pauseWarningNotificationId: null,
+      pauseExpiredNotificationId: null,
+      lastPausedTimeoutMeta: null,
+      midCheckpointNextAtSeconds: null,
+      midCheckpointGraceEndsAtMs: null,
+      midCheckpointGraceRemainingSeconds: 0,
+      midCheckpointStatus: 'idle',
       lastCompletedSession: null,
       lastSkippedRescheduledAt: null,
     });
@@ -1110,5 +1716,10 @@ export const useFocusStore = create<FocusState>((set, get) => ({
     return { resetSessionId };
   },
 
-  clearLastCompleted: () => set({ lastCompletedSession: null, lastSkippedRescheduledAt: null }),
+  clearLastCompleted: () =>
+    set({
+      lastCompletedSession: null,
+      lastSkippedRescheduledAt: null,
+      lastPausedTimeoutMeta: null,
+    }),
 }));
