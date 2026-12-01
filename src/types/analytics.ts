@@ -12,14 +12,6 @@ export interface CategoryFocusPoint {
   taskCount: number;
 }
 
-export interface AnalyticsBaseline {
-  weeklyTrendPercent: number;
-  currentStreakDays: number;
-  longestStreakDays: number;
-  dailyFocusHistory: DailyFocusPoint[];
-  strongestDayInsight: string;
-}
-
 export interface AnalyticsSummary {
   totalFocusedMinutes: number;
   todayFocusedMinutes: number;
@@ -39,6 +31,5 @@ export interface AnalyticsSummary {
 }
 
 export interface AnalyticsRepository {
-  getBaseline(): Promise<AnalyticsBaseline>;
   getSummary(): Promise<AnalyticsSummary>;
 }
