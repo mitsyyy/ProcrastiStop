@@ -7,6 +7,8 @@ import { AppIcon } from '../ui/AppIcon';
 
 interface SessionControlBarProps {
   isRunning: boolean;
+  pauseLocked?: boolean;
+  pauseLabel?: string;
   onTogglePause: () => void;
   onEndSession: () => void;
   onOpenAppBlocking?: () => void;
@@ -14,11 +16,14 @@ interface SessionControlBarProps {
 
 export function SessionControlBar({
   isRunning,
+  pauseLocked = false,
+  pauseLabel,
   onTogglePause,
   onEndSession,
   onOpenAppBlocking,
 }: SessionControlBarProps) {
   const palette = useAppTheme();
+  const isVisuallyLocked = isRunning && pauseLocked;
 
   return (
     <View style={styles.row}>
@@ -42,18 +47,43 @@ export function SessionControlBar({
         onPress={onTogglePause}
         style={({ pressed }) => [styles.mainControl, pressed && styles.pressed]}
         accessibilityRole="button"
-        accessibilityLabel={isRunning ? 'Pause session' : 'Resume session'}
+        accessibilityState={{ disabled: isVisuallyLocked }}
+        accessibilityLabel={
+          isVisuallyLocked
+            ? 'Pause locked'
+            : isRunning
+              ? 'Pause session'
+              : 'Resume session'
+        }
       >
-        <LinearGradient
-          colors={palette.energyGradient}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-          style={[styles.mainCircle, Shadows.energyButton]}
+        {isVisuallyLocked ? (
+          <View style={[styles.mainCircle, styles.lockedMainCircle]}>
+            <AppIcon name="lock" size={24} color="rgba(255,255,255,0.68)" strokeWidth={2.2} />
+          </View>
+        ) : (
+          <LinearGradient
+            colors={palette.energyGradient}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 1, y: 1 }}
+            style={[styles.mainCircle, Shadows.energyButton]}
+          >
+            <AppIcon
+              name={isRunning ? 'pause' : 'play'}
+              size={28}
+              color="#ffffff"
+              strokeWidth={2.2}
+            />
+          </LinearGradient>
+        )}
+        <Text
+          style={[
+            Typography.caption,
+            styles.mainLabel,
+            isVisuallyLocked && styles.lockedMainLabel,
+          ]}
+          numberOfLines={1}
         >
-          <AppIcon name={isRunning ? 'pause' : 'play'} size={28} color="#ffffff" strokeWidth={2.2} />
-        </LinearGradient>
-        <Text style={[Typography.caption, styles.mainLabel]} numberOfLines={1}>
-          {isRunning ? 'Pause' : 'Resume'}
+          {pauseLabel ?? (isRunning ? 'Pause' : 'Resume')}
         </Text>
       </Pressable>
 
@@ -105,7 +135,7 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   mainControl: {
-    minWidth: 78,
+    minWidth: 88,
     alignItems: 'center',
     gap: Spacing.sm,
   },
@@ -116,9 +146,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  lockedMainCircle: {
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
+    borderWidth: 1.5,
+    borderColor: 'rgba(255, 255, 255, 0.24)',
+  },
   mainLabel: {
     color: '#ffffff',
     fontWeight: '700',
+  },
+  lockedMainLabel: {
+    color: 'rgba(255, 255, 255, 0.6)',
   },
   pressed: {
     transform: [{ scale: 0.94 }],

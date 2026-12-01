@@ -67,6 +67,18 @@ export function TaskRow({ task, onToggleComplete, onPress, isLast = false }: Tas
             {formatDeadlineLabel(task.deadline)}
           </Text>
           <Text style={[Typography.small, { color: palette.textMuted }]}>· {task.category}</Text>
+          {task.needsRescheduling ? (
+            <View style={[styles.needsReschedBadge, { backgroundColor: palette.warningSoft }]}>
+              <Text
+                style={[
+                  Typography.small,
+                  { color: palette.warningText, fontWeight: '700', fontSize: 10 },
+                ]}
+              >
+                Needs Rescheduling
+              </Text>
+            </View>
+          ) : null}
         </View>
       </Pressable>
 
@@ -107,7 +119,13 @@ const styles = StyleSheet.create({
   metaRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexWrap: 'wrap',
     gap: 6,
+  },
+  needsReschedBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: Radii.full,
   },
   dot: {
     width: 7,

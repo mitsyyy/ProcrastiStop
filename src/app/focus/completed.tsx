@@ -10,6 +10,7 @@ import { PrimaryButton } from '@/components/ui/PrimaryButton';
 import { ScreenBackground } from '@/components/ui/ScreenBackground';
 import { SecondaryButton } from '@/components/ui/SecondaryButton';
 import { Layout, Radii, Shadows, Spacing, Typography } from '@/constants/theme';
+import { computeSafePauseRescheduleIso } from '@/features/focus/pausePolicy';
 import { formatTimeShort } from '@/features/tasks/antiProcrastinationScheduler';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import { useFocusStore } from '@/store/focusStore';
@@ -22,12 +23,15 @@ export default function FocusCompletedScreen() {
 
   const lastCompletedSession = useFocusStore((s) => s.lastCompletedSession);
   const lastSkippedRescheduledAt = useFocusStore((s) => s.lastSkippedRescheduledAt);
+  const lastPausedTimeoutMeta = useFocusStore((s) => s.lastPausedTimeoutMeta);
+  const startSession = useFocusStore((s) => s.startSession);
   const sessions = useFocusStore((s) => s.sessions);
   const checkpoints = useFocusStore((s) => s.checkpoints);
   const clearLastCompleted = useFocusStore((s) => s.clearLastCompleted);
 
   const tasks = useTaskStore((s) => s.tasks);
   const updateTask = useTaskStore((s) => s.updateTask);
+  const preferences = useSettingsStore((s) => s.preferences);
   const showToast = useSettingsStore((s) => s.showToast);
 
   const session = lastCompletedSession ?? sessions[0] ?? null;
@@ -44,6 +48,13 @@ export default function FocusCompletedScreen() {
 
   const isSkipped = session?.status === 'skipped';
   const isMissed = session?.status === 'missed';
+  const isPausedTimeout = session?.status === 'paused_timeout';
+  const remainingMinutesAfterTimeout = useMemo(() => {
+    if (lastPausedTimeoutMeta?.remainingMinutes) return lastPausedTimeoutMeta.remainingMinutes;
+    if (!session) return preferences.focusDefaultMinutes;
+    const remSec = Math.max(60, session.plannedDurationMinutes * 60 - session.actualFocusSeconds);
+    return Math.max(1, Math.ceil(remSec / 60));
+  }, [lastPausedTimeoutMeta, session, preferences.focusDefaultMinutes]);
   const rescheduledIso =
     isSkipped || isMissed
       ? (lastSkippedRescheduledAt ?? linkedTask?.rescheduledStartAt ?? null)
@@ -53,10 +64,53 @@ export default function FocusCompletedScreen() {
     : '1 hour from now';
 
   const focusedMinutes = session
-    ? isSkipped || isMissed
+    ? isSkipped || isMissed || isPausedTimeout
       ? Math.round(session.actualFocusSeconds / 60)
       : Math.max(1, Math.round(session.actualFocusSeconds / 60))
     : 45;
+
+  const handleResumeRemainingNow = async () => {
+    clearLastCompleted();
+    await startSession({
+      taskId: linkedTask?.id ?? session?.taskId ?? null,
+      taskTitleSnapshot: linkedTask?.title ?? session?.taskTitleSnapshot ?? 'Focus Session',
+      plannedDurationMinutes: remainingMinutesAfterTimeout,
+      checkpointEnabled: preferences.checkpointEnabled,
+    });
+    showToast(`Resumed with ${remainingMinutesAfterTimeout}m remaining.`, 'success');
+    router.replace('/focus/active');
+  };
+
+  const handleRescheduleTimeout = async () => {
+    if (!linkedTask) {
+      showToast('No linked task found to reschedule.', 'warning');
+      return;
+    }
+    const safeSlot = computeSafePauseRescheduleIso(
+      linkedTask.deadline,
+      remainingMinutesAfterTimeout,
+    );
+    if (!safeSlot) {
+      showToast(
+        'Cannot reschedule — pushing the remaining minutes later would cross the hard deadline.',
+        'warning',
+        4500,
+      );
+      return;
+    }
+    await updateTask(linkedTask.id, {
+      rescheduledStartAt: safeSlot.rescheduledIso,
+      needsRescheduling: false,
+      estimatedMinutes: remainingMinutesAfterTimeout,
+    });
+    clearLastCompleted();
+    showToast(
+      `Rescheduled remaining ${remainingMinutesAfterTimeout}m for ${formatTimeShort(new Date(safeSlot.rescheduledIso))} (+${safeSlot.offsetMinutes}m).`,
+      'success',
+      4000,
+    );
+    router.replace('/(tabs)/home');
+  };
 
   const handleToggleLinkedTaskCompleted = async () => {
     if (!linkedTask) return;
@@ -134,39 +188,45 @@ export default function FocusCompletedScreen() {
                 {
                   color: isMissed
                     ? palette.dangerText
-                    : isSkipped
+                    : isSkipped || isPausedTimeout
                       ? palette.warningText
                       : palette.accentMint,
                 },
               ]}
             >
-              {isMissed
-                ? rescheduledIso
-                  ? 'Missed · Rescheduled +1h'
-                  : 'Missed · No +1h Retry'
-                : isSkipped
-                  ? 'Skipped · Rescheduled +1h'
-                  : session?.status === 'cancelled'
-                    ? 'Session wrapped up'
-                    : 'Nicely done'}
+              {isPausedTimeout
+                ? 'Incomplete · Paused Timeout'
+                : isMissed
+                  ? rescheduledIso
+                    ? 'Missed · Rescheduled +1h'
+                    : 'Missed · No +1h Retry'
+                  : isSkipped
+                    ? 'Skipped · Rescheduled +1h'
+                    : session?.status === 'cancelled'
+                      ? 'Session wrapped up'
+                      : 'Nicely done'}
             </Text>
             <Text style={[Typography.h1, styles.headline, { color: palette.text }]}>
-              {isMissed
-                ? 'Session marked Missed.'
-                : isSkipped
-                  ? 'Session marked Skipped.'
-                  : session?.status === 'cancelled'
-                    ? 'Focus time saved.'
-                    : 'Session completed.'}
+              {isPausedTimeout
+                ? 'Pause time expired.'
+                : isMissed
+                  ? 'Session marked Missed.'
+                  : isSkipped
+                    ? 'Session marked Skipped.'
+                    : session?.status === 'cancelled'
+                      ? 'Focus time saved.'
+                      : 'Session completed.'}
             </Text>
             <Text style={[Typography.body, styles.subCopy, { color: palette.textMuted }]}>
-              {isMissed
-                ? rescheduledIso
-                  ? `Alarm went untouched for 3 minutes. Marked Missed and automatically scheduled a new attempt for ${rescheduledLabel}.`
-                  : 'The task due date was reached or its scheduled window ended unstarted. All alarms and +1h retries have been cancelled.'
-                : isSkipped
-                  ? `Not marked completed. We automatically re-queued this task for ${rescheduledLabel} with a 5-min pre-session warning and auto-start alarm.`
-                  : 'You protected dedicated time for what mattered most.'}
+              {isPausedTimeout
+                ? `Logged ${focusedMinutes}m up to your pause point. Resume Now with ${remainingMinutesAfterTimeout}m left, reschedule to a later slot, or leave marked Needs Rescheduling.`
+                : isMissed
+                  ? rescheduledIso
+                    ? `Alarm went untouched for 3 minutes. Marked Missed and automatically scheduled a new attempt for ${rescheduledLabel}.`
+                    : 'The task due date was reached or its scheduled window ended unstarted. All alarms and +1h retries have been cancelled.'
+                  : isSkipped
+                    ? `Not marked completed. We automatically re-queued this task for ${rescheduledLabel} with a 5-min pre-session warning and auto-start alarm.`
+                    : 'You protected dedicated time for what mattered most.'}
             </Text>
 
             <View style={styles.durationRow}>
@@ -304,12 +364,31 @@ export default function FocusCompletedScreen() {
           ) : null}
 
           <View style={styles.actions}>
-            <PrimaryButton
-              title={isSkipped ? 'Restart Focus Now' : 'Start Another Session'}
-              icon="play"
-              tone="energy"
-              onPress={handleContinueWorking}
-            />
+            {isPausedTimeout ? (
+              <>
+                <PrimaryButton
+                  title={`Resume Now (${remainingMinutesAfterTimeout}m left)`}
+                  icon="play"
+                  tone="energy"
+                  onPress={() => void handleResumeRemainingNow()}
+                />
+                {linkedTask ? (
+                  <SecondaryButton
+                    title="Reschedule (+30m)"
+                    icon="clock"
+                    onPress={() => void handleRescheduleTimeout()}
+                    fullWidth
+                  />
+                ) : null}
+              </>
+            ) : (
+              <PrimaryButton
+                title={isSkipped ? 'Restart Focus Now' : 'Start Another Session'}
+                icon="play"
+                tone="energy"
+                onPress={handleContinueWorking}
+              />
+            )}
             <SecondaryButton
               title="Return to Dashboard"
               onPress={handleReturnHome}
