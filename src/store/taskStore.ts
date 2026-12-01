@@ -7,6 +7,7 @@ import {
 import { filterTasks, getNextTaskStatus, sortTasks } from '@/features/tasks/taskUtils';
 import { focusRepository } from '@/repositories/focusRepository';
 import { taskRepository } from '@/repositories/taskRepository';
+import { getCurrentAuthUid } from '@/services/firebase/authService';
 import { syncScheduledPreSessionAndNudgeNotifications } from '@/services/notifications/notificationService';
 import { useSettingsStore } from '@/store/settingsStore';
 import type { FocusSession } from '@/types/focus';
@@ -21,6 +22,8 @@ interface TaskState {
   sortBy: TaskSortBy;
   searchQuery: string;
 
+  setTasksFromSnapshot: (tasks: Task[]) => void;
+  resetTasks: () => void;
   loadTasks: () => Promise<void>;
   createTask: (input: CreateTaskInput) => Promise<Task>;
   updateTask: (id: string, changes: Partial<Task>) => Promise<Task>;
@@ -43,6 +46,19 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   sortBy: 'deadline',
   searchQuery: '',
 
+  setTasksFromSnapshot: (tasks) => set({ tasks, loading: false, error: null }),
+
+  resetTasks: () =>
+    set({
+      tasks: [],
+      loading: false,
+      error: null,
+      filterStatus: 'all',
+      filterCategory: 'All',
+      sortBy: 'deadline',
+      searchQuery: '',
+    }),
+
   loadTasks: async () => {
     set({ loading: true, error: null });
     try {
@@ -59,7 +75,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   createTask: async (input) => {
     set({ error: null });
     const created = await taskRepository.create(input);
-    const nextTasks = [created, ...get().tasks];
+    const nextTasks = [created, ...get().tasks.filter((t) => t.id !== created.id)];
     set({ tasks: nextTasks });
     // Immediately arm OS-level exact 5-min pre-session warnings & auto-start alarms
     void syncScheduledPreSessionAndNudgeNotifications(
@@ -96,6 +112,10 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   },
 
   reconcileMissedTasks: async (activeSession = null) => {
+    if (!getCurrentAuthUid()) return 0;
+    const settingsUser = useSettingsStore.getState().user;
+    if (!settingsUser || settingsUser.role === 'admin') return 0;
+
     const tasks = get().tasks;
     const { preferences } = useSettingsStore.getState();
     const now = new Date();

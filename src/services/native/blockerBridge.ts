@@ -49,27 +49,6 @@ const DEFAULT_PERMISSIONS: BlockerPermissionsState = {
 };
 
 /**
- * Fallback sample catalog used ONLY on web / non-Android simulation environments.
- * On Android APK builds, getInstalledApps() returns 100% of the user's real installed apps & icons.
- */
-const FALLBACK_CATALOG_APPS: InstalledAppInfo[] = [
-  { packageName: 'com.android.chrome', displayName: 'Google Chrome', category: 'browsers' },
-  { packageName: 'com.brave.browser', displayName: 'Brave', category: 'browsers' },
-  { packageName: 'com.instagram.android', displayName: 'Instagram', category: 'social' },
-  { packageName: 'com.facebook.katana', displayName: 'Facebook', category: 'social' },
-  { packageName: 'com.facebook.orca', displayName: 'Messenger', category: 'messaging' },
-  { packageName: 'com.zhiliaoapp.musically', displayName: 'TikTok', category: 'video' },
-  { packageName: 'com.google.android.youtube', displayName: 'YouTube', category: 'video' },
-  { packageName: 'com.shopee.ph', displayName: 'Shopee', category: 'shopping' },
-  { packageName: 'com.discord', displayName: 'Discord', category: 'messaging' },
-  { packageName: 'com.twitter.android', displayName: 'X (Twitter)', category: 'social' },
-  { packageName: 'com.reddit.frontpage', displayName: 'Reddit', category: 'social' },
-  { packageName: 'com.netflix.mediaclient', displayName: 'Netflix', category: 'video' },
-  { packageName: 'com.spotify.music', displayName: 'Spotify', category: 'video' },
-  { packageName: 'com.android.vending', displayName: 'Play Store', category: 'other' },
-];
-
-/**
  * Real StayFree-inspired Android Runtime App Blocker Bridge.
  * - Queries all launchable user apps with real native icons via Android <queries> LAUNCHER intent
  * - Guides unlocking Android 13–15 "Controlled by Restricted Setting" via App Info Settings
@@ -170,10 +149,10 @@ class RealOrFallbackBlockerBridge implements BlockerBridge {
             .sort((a, b) => a.displayName.localeCompare(b.displayName));
         }
       } catch {
-        // Fallback below if PackageManager query fails
+        return [];
       }
     }
-    return FALLBACK_CATALOG_APPS;
+    return [];
   }
 
   async activateBlocker(
