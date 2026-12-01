@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { StyleSheet, Text, TextInput, View, type TextInputProps, type ViewStyle } from 'react-native';
 
 import { Radii, Spacing, Typography } from '@/constants/theme';
@@ -8,6 +9,7 @@ interface TextFieldProps extends Omit<TextInputProps, 'style'> {
   label: string;
   optionalTag?: string;
   icon?: AppIconName;
+  rightAccessory?: ReactNode;
   error?: string;
   helperText?: string;
   containerStyle?: ViewStyle;
@@ -17,6 +19,7 @@ export function TextField({
   label,
   optionalTag,
   icon,
+  rightAccessory,
   error,
   helperText,
   multiline,
@@ -61,6 +64,7 @@ export function TextField({
           ]}
           {...inputProps}
         />
+        {rightAccessory && !multiline ? <View style={styles.rightAccessory}>{rightAccessory}</View> : null}
       </View>
 
       {error ? (
@@ -105,5 +109,9 @@ const styles = StyleSheet.create({
   multilineInput: {
     minHeight: 80,
     paddingVertical: 0,
+  },
+  rightAccessory: {
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });
