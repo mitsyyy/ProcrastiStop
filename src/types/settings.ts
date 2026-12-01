@@ -1,6 +1,9 @@
 import type { BlockedAppSettings } from './blocker';
 import type { ThemeMode } from '@/constants/theme';
 
+export type UserRole = 'user' | 'admin';
+export type AccountStatus = 'active' | 'disabled';
+
 export interface UserPreferences {
   focusDefaultMinutes: number;
   shortBreakMinutes: number;
@@ -15,14 +18,39 @@ export interface UserPreferences {
   aiMediaPipeThreshold?: number; // 0.18 - 0.60 (default 0.28)
 }
 
-export interface MockUser {
+export interface GlobalSystemPolicy {
+  focusDefaultMinutes: number;
+  shortBreakMinutes: number;
+  longBreakMinutes: number;
+  checkpointEnabled: boolean;
+  notificationsEnabled: boolean;
+  remindBeforeSessionMinutes: number;
+  defaultDailySessionStartTime: string;
+  defaultDailyReminderCount: number;
+  aiCheckpointConfidenceThreshold: number;
+  aiMediaPipeThreshold: number;
+  defaultBlockerEnabled: boolean;
+  defaultBlockDuringFocus: boolean;
+  defaultAllowEmergencyExit: boolean;
+  defaultBlockedAppPackages: string[];
+  updatedAt?: string | null;
+  updatedBy?: string | null;
+}
+
+export interface AppUser {
   id: string;
+  uid: string;
+  displayName: string;
   fullName: string;
   email: string;
   initials: string;
+  role: UserRole;
+  accountStatus: AccountStatus;
+  emailVerified: boolean;
+  acceptedTermsAt: string | null;
+  blockedAppPackages: string[];
+  createdAt: string | null;
   signedInAt: string;
-  isDemoAccount: boolean;
-  role?: 'user' | 'admin';
 }
 
 export interface AdminAuditLogEntry {
@@ -30,6 +58,7 @@ export interface AdminAuditLogEntry {
   action: string;
   details: string;
   actor: string;
+  actorUid?: string;
   timestamp: string;
 }
 
@@ -42,13 +71,40 @@ export interface ScheduledReminderPreview {
   taskId?: string;
 }
 
+export interface UserProfileSnapshot {
+  user: AppUser;
+  preferences: Partial<UserPreferences>;
+  blockerSettings: BlockedAppSettings;
+}
+
 export interface SettingsRepository {
   getPreferences(): Promise<UserPreferences>;
   updatePreferences(changes: Partial<UserPreferences>): Promise<UserPreferences>;
+  getGlobalPolicy(): Promise<GlobalSystemPolicy>;
+  updateGlobalPolicy(
+    changes: Partial<GlobalSystemPolicy>,
+    updatedBy?: string,
+  ): Promise<GlobalSystemPolicy>;
+  subscribeGlobalPolicy(
+    onData: (policy: GlobalSystemPolicy) => void,
+    onError?: (err: Error) => void,
+  ): () => void;
+  subscribeUserProfile(
+    uid: string,
+    onData: (snapshot: UserProfileSnapshot | null) => void,
+    onError?: (err: Error) => void,
+  ): () => void;
   getBlockedApps(): Promise<BlockedAppSettings>;
   updateBlockedApps(settings: BlockedAppSettings): Promise<BlockedAppSettings>;
-  getAuthUser(): Promise<MockUser | null>;
-  saveAuthUser(user: MockUser | null): Promise<void>;
+  subscribeAllUsers(
+    onData: (users: AppUser[]) => void,
+    onError?: (err: Error) => void,
+  ): () => void;
+  subscribeAdminAuditLogs(
+    onData: (logs: AdminAuditLogEntry[]) => void,
+    onError?: (err: Error) => void,
+  ): () => void;
+  appendAdminAuditLog(action: string, details: string, actor: string, actorUid?: string): Promise<AdminAuditLogEntry>;
   getOnboardingCompleted(): Promise<boolean>;
   setOnboardingCompleted(completed: boolean): Promise<void>;
   getPermissionOnboardingCompleted(): Promise<boolean | null>;
