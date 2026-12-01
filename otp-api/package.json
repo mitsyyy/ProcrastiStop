@@ -1,0 +1,13 @@
+{
+  "name": "procrastistop-otp-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Free Vercel serverless SMTP Email OTP backend for ProcrastiStop",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.2.0",
+    "nodemailer": "^6.10.0"
+  }
+}
