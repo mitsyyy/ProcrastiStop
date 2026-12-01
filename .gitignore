@@ -31,7 +31,17 @@ yarn-error.*
 *.pem
 
 # local env files
+.env
 .env*.local
+serviceAccountKey.json
+functions/node_modules/
+functions/lib/
+functions/.env
+functions/.env.*
+otp-api/node_modules/
+otp-api/.vercel/
+otp-api/.env
+otp-api/.env.*
 
 # typescript
 *.tsbuildinfo
