@@ -89,6 +89,9 @@ export function TermsAndConditionsModal({
           <ScrollView
             style={styles.scrollBody}
             contentContainerStyle={styles.scrollContent}
+            showsVerticalScrollIndicator={false}
+            showsHorizontalScrollIndicator={false}
+            nestedScrollEnabled
             bounces={false}
           >
             <Text style={[Typography.small, { color: palette.textMuted, lineHeight: 19 }]}>
