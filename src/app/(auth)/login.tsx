@@ -15,10 +15,13 @@ import { AppIcon } from '@/components/ui/AppIcon';
 import { IconButton } from '@/components/ui/IconButton';
 import { PrimaryButton } from '@/components/ui/PrimaryButton';
 import { ScreenBackground } from '@/components/ui/ScreenBackground';
-import { SecondaryButton } from '@/components/ui/SecondaryButton';
 import { TextField } from '@/components/ui/TextField';
-import { Layout, Radii, Spacing, Typography } from '@/constants/theme';
+import { Layout, Radii, Shadows, Spacing, Typography } from '@/constants/theme';
 import { useAppTheme } from '@/hooks/useAppTheme';
+import {
+  formatFirebaseAuthError,
+} from '@/services/firebase/authService';
+import { getMissingFirebaseEnvVars, isFirebaseConfigured } from '@/services/firebase/config';
 import { getCriticalPermissionsSnapshot } from '@/services/native/focusOverlayPermissions';
 import { useSettingsStore } from '@/store/settingsStore';
 import { validateEmail, validatePassword } from '@/utils/validation';
@@ -28,8 +31,6 @@ export default function LoginScreen() {
   const insets = useSafeAreaInsets();
 
   const signInWithEmail = useSettingsStore((s) => s.signInWithEmail);
-  const signInAdmin = useSettingsStore((s) => s.signInAdmin);
-  const signInDemo = useSettingsStore((s) => s.signInDemo);
   const completePermissionOnboarding = useSettingsStore((s) => s.completePermissionOnboarding);
   const showToast = useSettingsStore((s) => s.showToast);
 
@@ -40,12 +41,9 @@ export default function LoginScreen() {
   const [authError, setAuthError] = useState<string | undefined>(undefined);
   const [submitting, setSubmitting] = useState(false);
 
-  const trimmedIdentifier = email.trim();
-  const isAdminAttempt = trimmedIdentifier === 'admin';
-  const emailCheck = isAdminAttempt ? { valid: true } : validateEmail(email);
-  const passwordCheck = validatePassword(password);
 
-  const routeAfterAuth = async () => {
+
+  const routeStandardUserAfterAuth = async () => {
     if (Platform.OS === 'web') {
       await completePermissionOnboarding();
       router.replace('/(tabs)/home');
@@ -66,39 +64,21 @@ export default function LoginScreen() {
     setSubmitted(true);
     setAuthError(undefined);
 
-    if (trimmedIdentifier === 'admin') {
-      if (password === 'user123') {
-        setSubmitting(true);
-        try {
-          await signInAdmin();
-          showToast('Signed in to Admin Portal.', 'success');
-          router.replace('/admin' as never);
-        } finally {
-          setSubmitting(false);
-        }
+    if (!emailCheck.valid || !passwordCheck.valid) return;
+
+    setSubmitting(true);
+    try {
+      const signedInUser = await signInWithEmail(email, password);
+      if (signedInUser.role === 'admin') {
+        showToast(`Signed in as ${signedInUser.displayName}.`, 'success');
+        router.replace('/admin' as never);
         return;
       }
-      setAuthError('Invalid credentials.');
-      return;
-    }
 
-    if (!emailCheck.valid || !passwordCheck.valid) return;
-    setSubmitting(true);
-    try {
-      await signInWithEmail(email);
-      showToast('Signed in locally (Stage 1 mock auth).', 'success');
-      await routeAfterAuth();
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleDemoAccount = async () => {
-    setSubmitting(true);
-    try {
-      await signInDemo();
-      showToast('Signed in with Demo Account (Alex Morgan).', 'success');
-      await routeAfterAuth();
+      showToast(`Welcome back, ${signedInUser.displayName}.`, 'success');
+      await routeStandardUserAfterAuth();
+    } catch (err) {
+      setAuthError(formatFirebaseAuthError(err));
     } finally {
       setSubmitting(false);
     }
@@ -142,14 +122,29 @@ export default function LoginScreen() {
                 Welcome back
               </Text>
               <Text style={[Typography.body, { color: palette.textMuted, marginTop: 6 }]}>
-                Sign in to continue protecting time for your deadlines.
+                Sign in with your ProcrastiStop account to sync your tasks and focus sessions.
               </Text>
             </View>
 
+            {missingEnvVars.length > 0 ? (
+              <View
+                style={[
+                  styles.configBanner,
+                  { backgroundColor: palette.warningSoft, borderColor: palette.warning },
+                ]}
+              >
+                <AppIcon name="alert" size={16} color={palette.warningText} />
+                <Text style={[Typography.small, { color: palette.warningText, flex: 1 }]}>
+                  Firebase is not configured yet. Copy .env.example to .env and add your Firebase
+                  Web App keys.
+                </Text>
+              </View>
+            ) : null}
+
             <View style={styles.form}>
               <TextField
-                label="Email or username"
-                placeholder="you@example.com"
+                label="Email address"
+                placeholder="you@procrastistop.app"
                 icon="mail"
                 value={email}
                 onChangeText={(val) => {
@@ -164,7 +159,7 @@ export default function LoginScreen() {
               <View style={styles.passwordWrap}>
                 <TextField
                   label="Password"
-                  placeholder="At least 6 characters"
+                  placeholder="Enter your password"
                   icon="lock"
                   value={password}
                   onChangeText={(val) => {
@@ -176,15 +171,8 @@ export default function LoginScreen() {
                     authError ?? (submitted && !passwordCheck.valid ? passwordCheck.error : undefined)
                   }
                 />
-                <Pressable
-                  onPress={() => setHidePassword((v) => !v)}
-                  style={styles.eyeToggle}
-                  hitSlop={8}
-                >
-                  <Text style={[Typography.small, { color: palette.accentMint }]}>
-                    {hidePassword ? 'Show password' : 'Hide password'}
-                  </Text>
-                </Pressable>
+
+                <Pressable onPress={() => setHidePassword((v) => !v)} style={styles.forgotLink} hitSlop={8}><Text style={[Typography.small, { color: palette.accentMint }]}>{hidePassword ? 'Show password' : 'Hide password'}</Text></Pressable>
               </View>
 
               <PrimaryButton
@@ -192,29 +180,21 @@ export default function LoginScreen() {
                 tone="energy"
                 onPress={handleSignIn}
                 loading={submitting}
-              />
-
-              <SecondaryButton
-                title="Continue with Demo Account"
-                icon="spark"
-                onPress={handleDemoAccount}
-                disabled={submitting}
-                fullWidth
+                disabled={submitting || !isFirebaseConfigured}
               />
             </View>
 
-            <View
+            {/* <View
               style={[
-                styles.stageNote,
+                styles.securityNote,
                 { backgroundColor: palette.surfaceGlass, borderColor: palette.border },
               ]}
             >
               <AppIcon name="lock" size={14} color={palette.accentMint} />
               <Text style={[Typography.small, { color: palette.textMuted, flex: 1 }]}>
-                Stage 1 Mock Auth: Accounts persist locally via AsyncStorage + SecureStore. Firebase
-                Auth replaces this in Stage 2.
+                Secured with Firebase Authentication &amp; real-time Cloud Firestore sync.
               </Text>
-            </View>
+            </View> */}
 
             <View style={styles.switchRow}>
               <Text style={[Typography.caption, { color: palette.textMuted }]}>
@@ -229,6 +209,7 @@ export default function LoginScreen() {
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
+
     </ScreenBackground>
   );
 }
@@ -267,16 +248,62 @@ const styles = StyleSheet.create({
   headerCopy: {
     marginTop: Spacing.md,
   },
+  configBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
+    padding: Spacing.md,
+    borderRadius: Radii.md,
+    borderWidth: 1,
+  },
   form: {
     gap: Spacing.md + 2,
   },
   passwordWrap: {
     gap: 6,
   },
-  eyeToggle: {
+  forgotLink: {
     alignSelf: 'flex-end',
+    paddingVertical: 2,
   },
-  stageNote: {
+  modalOverlay: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: Spacing.xl,
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: 400,
+    borderRadius: Radii.xl,
+    borderWidth: 1,
+    padding: Spacing.xl,
+    gap: Spacing.lg,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.md,
+  },
+  modalIconWrap: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalBody: {
+    gap: Spacing.md,
+  },
+  sentNotice: {
+    padding: Spacing.md,
+    borderRadius: Radii.md,
+    borderWidth: 1,
+  },
+  modalActions: {
+    gap: Spacing.sm,
+  },
+  securityNote: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: Spacing.sm,

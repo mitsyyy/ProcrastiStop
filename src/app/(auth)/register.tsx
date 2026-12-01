@@ -11,15 +11,17 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { TermsAndConditionsModal } from '@/components/legal/TermsAndConditionsModal';
 import { AppIcon } from '@/components/ui/AppIcon';
 import { IconButton } from '@/components/ui/IconButton';
 import { PrimaryButton } from '@/components/ui/PrimaryButton';
 import { ScreenBackground } from '@/components/ui/ScreenBackground';
-import { SecondaryButton } from '@/components/ui/SecondaryButton';
 import { TextField } from '@/components/ui/TextField';
-import { Layout, Spacing, Typography } from '@/constants/theme';
+import { Layout, Radii, Spacing, Typography } from '@/constants/theme';
 import { useAppTheme } from '@/hooks/useAppTheme';
-import { getCriticalPermissionsSnapshot } from '@/services/native/focusOverlayPermissions';
+import { getMissingFirebaseEnvVars, isFirebaseConfigured } from '@/services/firebase/config';
+import { OtpServiceError, requestEmailOtp } from '@/services/firebase/otpService';
+import { usePendingRegistrationStore } from '@/store/pendingRegistrationStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { validateEmail, validatePassword } from '@/utils/validation';
 
@@ -27,16 +29,19 @@ export default function RegisterScreen() {
   const palette = useAppTheme();
   const insets = useSafeAreaInsets();
 
-  const registerAccount = useSettingsStore((s) => s.registerAccount);
-  const signInDemo = useSettingsStore((s) => s.signInDemo);
-  const completePermissionOnboarding = useSettingsStore((s) => s.completePermissionOnboarding);
+  const setPendingRegistration = usePendingRegistrationStore((s) => s.setPending);
   const showToast = useSettingsStore((s) => s.showToast);
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [hidePassword, setHidePassword] = useState(true);
+  const [hideConfirmPassword, setHideConfirmPassword] = useState(true);
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
+  const [termsModalVisible, setTermsModalVisible] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  const [submitError, setSubmitError] = useState<string | undefined>(undefined);
   const [submitting, setSubmitting] = useState(false);
 
   const nameError = submitted && !fullName.trim() ? 'Full name is required.' : undefined;
@@ -45,45 +50,47 @@ export default function RegisterScreen() {
   const confirmError =
     submitted && password !== confirmPassword ? 'Passwords do not match.' : undefined;
 
-  const routeAfterAuth = async () => {
-    if (Platform.OS === 'web') {
-      await completePermissionOnboarding();
-      router.replace('/(tabs)/home');
-      return;
-    }
-    const snap = await getCriticalPermissionsSnapshot();
-    const needsNotifications = snap.notifications.status !== 'granted';
-    const needsOverlay = Platform.OS === 'android' && snap.overlay !== 'granted';
-    if (needsNotifications || needsOverlay) {
-      router.replace('/(auth)/permissions');
-      return;
-    }
-    await completePermissionOnboarding();
-    router.replace('/(tabs)/home');
-  };
+  const missingEnvVars = isFirebaseConfigured ? [] : getMissingFirebaseEnvVars();
 
   const handleRegister = async () => {
     setSubmitted(true);
-    if (nameError || !emailCheck.valid || !passwordCheck.valid || password !== confirmPassword) {
+    setSubmitError(undefined);
+
+    if (
+      !fullName.trim() ||
+      !emailCheck.valid ||
+      !passwordCheck.valid ||
+      password !== confirmPassword ||
+      !acceptedTerms
+    ) {
       return;
     }
 
     setSubmitting(true);
     try {
-      await registerAccount(fullName, email);
-      showToast('Local profile created for Stage 1 demo.', 'success');
-      await routeAfterAuth();
-    } finally {
-      setSubmitting(false);
-    }
-  };
+      const normalizedEmail = email.trim().toLowerCase();
+      const trimmedName = fullName.trim();
+      const res = await requestEmailOtp(normalizedEmail, trimmedName);
+      const cooldownMs = (res.cooldownSeconds || 60) * 1000;
 
-  const handleDemoAccount = async () => {
-    setSubmitting(true);
-    try {
-      await signInDemo();
-      showToast('Signed in with Demo Account (Alex Morgan).', 'success');
-      await routeAfterAuth();
+      setPendingRegistration({
+        fullName: trimmedName,
+        email: normalizedEmail,
+        password,
+        acceptedTerms: true,
+        cooldownUntilMs: Date.now() + cooldownMs,
+      });
+
+      showToast(`Verification code sent to ${normalizedEmail}.`, 'success');
+      router.push('/(auth)/verify-otp' as never);
+    } catch (err) {
+      if (err instanceof OtpServiceError) {
+        setSubmitError(err.message);
+      } else if (err instanceof Error) {
+        setSubmitError(err.message);
+      } else {
+        setSubmitError('Unable to send verification code right now. Please try again.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -127,17 +134,36 @@ export default function RegisterScreen() {
                 Create your account
               </Text>
               <Text style={[Typography.body, { color: palette.textMuted, marginTop: 6 }]}>
-                Start protecting focused blocks for the deadlines that matter most.
+                Verify your email with a 6-digit code to sync your focus sessions securely in
+                Firebase.
               </Text>
             </View>
+
+            {missingEnvVars.length > 0 ? (
+              <View
+                style={[
+                  styles.configBanner,
+                  { backgroundColor: palette.warningSoft, borderColor: palette.warning },
+                ]}
+              >
+                <AppIcon name="alert" size={16} color={palette.warningText} />
+                <Text style={[Typography.small, { color: palette.warningText, flex: 1 }]}>
+                  Firebase environment variables not configured yet. Add them to .env (see
+                  .env.example).
+                </Text>
+              </View>
+            ) : null}
 
             <View style={styles.form}>
               <TextField
                 label="Full name"
-                placeholder="Alex Morgan"
+                placeholder="Your full name"
                 icon="user"
                 value={fullName}
-                onChangeText={setFullName}
+                onChangeText={(val) => {
+                  setFullName(val);
+                  if (submitError) setSubmitError(undefined);
+                }}
                 error={nameError}
               />
 
@@ -146,7 +172,10 @@ export default function RegisterScreen() {
                 placeholder="you@example.com"
                 icon="mail"
                 value={email}
-                onChangeText={setEmail}
+                onChangeText={(val) => {
+                  setEmail(val);
+                  if (submitError) setSubmitError(undefined);
+                }}
                 keyboardType="email-address"
                 autoCapitalize="none"
                 error={submitted && !emailCheck.valid ? emailCheck.error : undefined}
@@ -157,8 +186,11 @@ export default function RegisterScreen() {
                 placeholder="At least 6 characters"
                 icon="lock"
                 value={password}
-                onChangeText={setPassword}
-                secureTextEntry
+                onChangeText={(val) => {
+                  setPassword(val);
+                  if (submitError) setSubmitError(undefined);
+                }}
+                secureTextEntry={hidePassword}
                 error={submitted && !passwordCheck.valid ? passwordCheck.error : undefined}
               />
 
@@ -167,24 +199,72 @@ export default function RegisterScreen() {
                 placeholder="Repeat your password"
                 icon="lock"
                 value={confirmPassword}
-                onChangeText={setConfirmPassword}
-                secureTextEntry
+                onChangeText={(val) => {
+                  setConfirmPassword(val);
+                  if (submitError) setSubmitError(undefined);
+                }}
+                secureTextEntry={hideConfirmPassword}
                 error={confirmError}
               />
+
+              {/* Placement 1 — Required Terms & Conditions Agreement directly above Create account */}
+              <View style={styles.termsRow}>
+                <Pressable
+                  onPress={() => setAcceptedTerms((v) => !v)}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: acceptedTerms }}
+                  accessibilityLabel="I agree to the Terms and Conditions"
+                  hitSlop={8}
+                  style={[
+                    styles.checkbox,
+                    {
+                      backgroundColor: acceptedTerms ? palette.primary : 'transparent',
+                      borderColor: acceptedTerms ? palette.primary : palette.border,
+                    },
+                  ]}
+                >
+                  {acceptedTerms ? <AppIcon name="check" size={14} color="#ffffff" /> : null}
+                </Pressable>
+                <View style={styles.termsCopyWrap}>
+                  <Text style={[Typography.caption, { color: palette.textSecondary }]}>
+                    I agree to the{' '}
+                    <Text
+                      onPress={() => setTermsModalVisible(true)}
+                      style={[
+                        Typography.caption,
+                        {
+                          color: palette.accentMint,
+                          fontWeight: '700',
+                          textDecorationLine: 'underline',
+                        },
+                      ]}
+                    >
+                      Terms &amp; Conditions
+                    </Text>
+                  </Text>
+                </View>
+              </View>
+
+              {submitError ? (
+                <View
+                  style={[
+                    styles.errorBanner,
+                    { backgroundColor: palette.dangerSoft, borderColor: palette.danger },
+                  ]}
+                >
+                  <AppIcon name="alert" size={16} color={palette.dangerText} />
+                  <Text style={[Typography.small, { color: palette.dangerText, flex: 1 }]}>
+                    {submitError}
+                  </Text>
+                </View>
+              ) : null}
 
               <PrimaryButton
                 title="Create account"
                 tone="energy"
                 onPress={handleRegister}
                 loading={submitting}
-              />
-
-              <SecondaryButton
-                title="Continue with Demo Account"
-                icon="spark"
-                onPress={handleDemoAccount}
-                disabled={submitting}
-                fullWidth
+                disabled={!acceptedTerms || submitting || !isFirebaseConfigured}
               />
             </View>
 
@@ -201,6 +281,12 @@ export default function RegisterScreen() {
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
+
+      <TermsAndConditionsModal
+        visible={termsModalVisible}
+        onClose={() => setTermsModalVisible(false)}
+        onAccept={() => setAcceptedTerms(true)}
+      />
     </ScreenBackground>
   );
 }
@@ -239,8 +325,41 @@ const styles = StyleSheet.create({
   headerCopy: {
     marginTop: Spacing.sm,
   },
+  configBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
+    padding: Spacing.md,
+    borderRadius: Radii.md,
+    borderWidth: 1,
+  },
   form: {
     gap: Spacing.md + 2,
+  },
+  termsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm + 2,
+    paddingVertical: Spacing.xs,
+  },
+  checkbox: {
+    width: 22,
+    height: 22,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  termsCopyWrap: {
+    flex: 1,
+  },
+  errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
+    padding: Spacing.md,
+    borderRadius: Radii.md,
+    borderWidth: 1,
   },
   switchRow: {
     flexDirection: 'row',
