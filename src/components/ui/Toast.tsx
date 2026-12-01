@@ -15,9 +15,10 @@ export function Toast() {
 
   useEffect(() => {
     if (!toast) return;
+    const duration = toast.durationMs ?? 3200;
     const timer = setTimeout(() => {
       hideToast();
-    }, 3200);
+    }, duration);
     return () => clearTimeout(timer);
   }, [toast, hideToast]);
 

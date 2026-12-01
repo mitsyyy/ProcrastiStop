@@ -46,6 +46,10 @@ export const PRE_SESSION_ACTION_ON_THE_GO = 'PRE_SESSION_ON_THE_GO';
 export const PRE_SESSION_CATEGORY_SKIPPABLE = 'procrastistop_pre_session_skippable';
 export const PRE_SESSION_CATEGORY_UNSKIPPABLE = 'procrastistop_pre_session_unskippable';
 
+export const PAUSE_ACTION_RESUME_NOW = 'PAUSE_RESUME_NOW';
+export const PAUSE_ACTION_RESCHEDULE = 'PAUSE_RESCHEDULE';
+export const PAUSE_EXPIRED_CATEGORY = 'procrastistop_pause_expired';
+
 export interface NotificationPermissionState {
   status: 'granted' | 'denied' | 'undetermined' | 'unavailable';
   canAskAgain: boolean;
@@ -109,6 +113,20 @@ export async function ensurePreSessionNotificationCategories(): Promise<void> {
       {
         identifier: PRE_SESSION_ACTION_ON_THE_GO,
         buttonTitle: 'On-the-Go',
+        options: { opensAppToForeground: true },
+      },
+    ]);
+
+    // Version 11 Pause Timeout (05:00): Resume Now & Reschedule quick action buttons
+    await setNotificationCategoryAsync(PAUSE_EXPIRED_CATEGORY, [
+      {
+        identifier: PAUSE_ACTION_RESUME_NOW,
+        buttonTitle: 'Resume Now',
+        options: { opensAppToForeground: true },
+      },
+      {
+        identifier: PAUSE_ACTION_RESCHEDULE,
+        buttonTitle: 'Reschedule',
         options: { opensAppToForeground: true },
       },
     ]);
@@ -937,4 +955,141 @@ export function buildReminderPreviews(
   }
 
   return reminders;
+}
+
+/**
+ * Version 11 Feature 1 — Schedules the 3-step pause escalation local notifications:
+ * - 04:00 (240s): 1-minute break warning
+ * - 05:00 (300s): Pause expired with Resume Now & Reschedule quick action buttons
+ */
+export async function schedulePauseEscalationNotifications(params: {
+  taskId: string | null;
+  taskTitle: string;
+  remainingMinutes: number;
+  pauseStartedAtMs: number;
+}): Promise<{ warningId: string | null; expiredId: string | null }> {
+  if (Platform.OS === 'web') {
+    return { warningId: null, expiredId: null };
+  }
+  const perm = await getNotificationPermissionState();
+  if (perm.status !== 'granted') {
+    return { warningId: null, expiredId: null };
+  }
+
+  await ensureAndroidNotificationChannel();
+
+  let warningId: string | null = null;
+  let expiredId: string | null = null;
+
+  const warningDate = new Date(params.pauseStartedAtMs + 240_000);
+  const expiredDate = new Date(params.pauseStartedAtMs + 300_000);
+
+  try {
+    warningId = await scheduleNotificationAsync({
+      content: {
+        title: '1 minute left on your break',
+        body: '1 minute left on your break. Return to ProcrastiStop to resume your session.',
+        sound: 'default',
+        priority: AndroidNotificationPriority.MAX,
+        data: {
+          kind: 'pause_warning',
+          taskId: params.taskId ?? '',
+          route: '/focus/active',
+        },
+      },
+      trigger: {
+        type: SchedulableTriggerInputTypes.DATE,
+        date: warningDate,
+        channelId: Platform.OS === 'android' ? PROCRASTISTOP_NOTIFICATION_CHANNEL_ID : undefined,
+      },
+    });
+  } catch {
+    warningId = null;
+  }
+
+  try {
+    expiredId = await scheduleNotificationAsync({
+      content: {
+        title: 'Break time ended',
+        body: `Your 5-minute pause for "${params.taskTitle}" expired. Tap Resume Now (${params.remainingMinutes}m left) or Reschedule.`,
+        sound: 'default',
+        priority: AndroidNotificationPriority.MAX,
+        categoryIdentifier: PAUSE_EXPIRED_CATEGORY,
+        data: {
+          kind: 'pause_expired',
+          taskId: params.taskId ?? '',
+          taskTitle: params.taskTitle,
+          remainingMinutes: params.remainingMinutes,
+          route: '/(tabs)/home',
+        },
+      },
+      trigger: {
+        type: SchedulableTriggerInputTypes.DATE,
+        date: expiredDate,
+        channelId: Platform.OS === 'android' ? PROCRASTISTOP_NOTIFICATION_CHANNEL_ID : undefined,
+      },
+    });
+  } catch {
+    expiredId = null;
+  }
+
+  return { warningId, expiredId };
+}
+
+export async function firePauseExpiredImmediateNotification(params: {
+  taskId: string | null;
+  taskTitle: string;
+  remainingMinutes: number;
+}): Promise<void> {
+  if (Platform.OS === 'web') return;
+  const perm = await getNotificationPermissionState();
+  if (perm.status !== 'granted') return;
+  await ensureAndroidNotificationChannel();
+
+  try {
+    await scheduleNotificationAsync({
+      content: {
+        title: 'Break time ended',
+        body: `Your 5-minute pause for "${params.taskTitle}" expired. Tap Resume Now (${params.remainingMinutes}m left) or Reschedule.`,
+        sound: 'default',
+        priority: AndroidNotificationPriority.MAX,
+        categoryIdentifier: PAUSE_EXPIRED_CATEGORY,
+        data: {
+          kind: 'pause_expired',
+          taskId: params.taskId ?? '',
+          taskTitle: params.taskTitle,
+          remainingMinutes: params.remainingMinutes,
+          route: '/(tabs)/home',
+        },
+      },
+      trigger: null,
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function fireMidSessionChimeNotification(taskTitle: string): Promise<void> {
+  if (Platform.OS === 'web') return;
+  const perm = await getNotificationPermissionState();
+  if (perm.status !== 'granted') return;
+  await ensureAndroidNotificationChannel();
+
+  try {
+    await scheduleNotificationAsync({
+      content: {
+        title: 'Mid-Session Workspace Check',
+        body: `Quick 2-minute window to verify your workspace for "${taskTitle}". Your timer keeps running.`,
+        sound: 'default',
+        priority: AndroidNotificationPriority.HIGH,
+        data: {
+          kind: 'mid_session_check',
+          route: '/focus/active',
+        },
+      },
+      trigger: null,
+    });
+  } catch {
+    // Non-fatal
+  }
 }
