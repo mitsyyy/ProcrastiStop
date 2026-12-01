@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "rewrites": [
+    {
+      "source": "/requestEmailOtp",
+      "destination": "/api/requestEmailOtp"
+    },
+    {
+      "source": "/verifyEmailOtpAndCreateAccount",
+      "destination": "/api/verifyEmailOtpAndCreateAccount"
+    }
+  ]
+}
