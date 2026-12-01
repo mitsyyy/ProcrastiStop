@@ -45,6 +45,7 @@ import {
   clearPendingAlarmIntent,
   disableAlarmExitLock,
   enableAlarmExitLock,
+  setNativeKeepScreenOn,
   suppressExitLockForPermissionDialog,
 } from '@/services/native/focusExitLock';
 import {
@@ -70,6 +71,8 @@ function readSingleParam(value: string | string[] | undefined): string | undefin
 }
 
 export default function CameraCheckpointScreen() {
+  // Version 11 Fix 3: Keep display strictly awake throughout camera scanning & transition
+
   const palette = useAppTheme();
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
@@ -99,14 +102,21 @@ export default function CameraCheckpointScreen() {
   const activeSession = useFocusStore((s) => s.activeSession);
   const startSession = useFocusStore((s) => s.startSession);
   const recordCheckpointResult = useFocusStore((s) => s.recordCheckpointResult);
+  const recordMidCheckpointResult = useFocusStore((s) => s.recordMidCheckpointResult);
   const exitCheckpointToActive = useFocusStore((s) => s.exitCheckpointToActive);
   const skipTaskBeforeStart = useFocusStore((s) => s.skipTaskBeforeStart);
   const missUntouchedAlarmAndReschedule = useFocusStore(
     (s) => s.missUntouchedAlarmAndReschedule,
   );
 
-  const isGateMode = mode === 'gate' || !activeSession;
+  const isMidSessionMode = mode === 'mid' && Boolean(activeSession);
+  const isGateMode = !isMidSessionMode && (mode === 'gate' || !activeSession);
   const isAlarmMode = isGateMode && paramAlarm === '1';
+
+  // Hold native FLAG_KEEP_SCREEN_ON throughout camera verification so screen never sleeps at verification
+  useEffect(() => {
+    void setNativeKeepScreenOn(true);
+  }, []);
 
   const linkedTask = useMemo(() => {
     const id = paramTaskId || activeSession?.taskId || null;
@@ -536,6 +546,19 @@ export default function CameraCheckpointScreen() {
       const detectedObjects =
         evaluation.matchedObjects.length > 0 ? evaluation.matchedObjects : [activeOpt.shortLabel];
 
+      if (isMidSessionMode) {
+        await recordMidCheckpointResult(true, {
+          detectedObjects,
+          confidence: evaluation.confidence,
+        });
+        showToast(
+          `${activeOpt.shortLabel} verified (${Math.round(evaluation.confidence * 100)}%) — mid-session check passed!`,
+          'success',
+        );
+        router.replace('/focus/active');
+        return;
+      }
+
       if (isGateMode) {
         if (linkedTask) {
           await updateTask(linkedTask.id, {
@@ -579,6 +602,8 @@ export default function CameraCheckpointScreen() {
       releaseAllGateLocks,
       silenceAlarm,
       clearGateWarningToast,
+      isMidSessionMode,
+      recordMidCheckpointResult,
       isGateMode,
       linkedTask,
       updateTask,
@@ -735,7 +760,9 @@ export default function CameraCheckpointScreen() {
     setTorchEnabled(false);
     await releaseAllGateLocks();
     clearGateWarningToast();
-    await exitCheckpointToActive();
+    if (!isMidSessionMode) {
+      await exitCheckpointToActive();
+    }
     router.replace('/focus/active');
   };
 

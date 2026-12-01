@@ -1,4 +1,5 @@
 import * as Haptics from 'expo-haptics';
+import { useKeepAwake } from 'expo-keep-awake';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
@@ -11,9 +12,15 @@ import { SessionControlBar } from '@/components/focus/SessionControlBar';
 import { AppIcon } from '@/components/ui/AppIcon';
 import { ConfirmationModal } from '@/components/ui/ConfirmationModal';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { PrimaryButton } from '@/components/ui/PrimaryButton';
 import { ScreenBackground } from '@/components/ui/ScreenBackground';
 import { SecondaryButton } from '@/components/ui/SecondaryButton';
-import { Layout, Spacing, Typography } from '@/constants/theme';
+import { Layout, Radii, Spacing, Typography } from '@/constants/theme';
+import {
+  formatMinSec,
+  getMaxPausesAllowed,
+  getPauseLockoutRemainingSeconds,
+} from '@/features/focus/pausePolicy';
 import {
   canSkipAndRescheduleTask,
   formatTimeShort,
@@ -22,12 +29,15 @@ import {
   SKIP_RESCHEDULE_DELAY_MS,
 } from '@/features/tasks/antiProcrastinationScheduler';
 import { useFocusTicker } from '@/hooks/useFocusTicker';
+import { setNativeKeepScreenOn } from '@/services/native/focusExitLock';
 import { useBlockerStore } from '@/store/blockerStore';
 import { useFocusStore } from '@/store/focusStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useTaskStore } from '@/store/taskStore';
 
 export default function ActiveFocusScreen() {
+  useKeepAwake();
+
   const insets = useSafeAreaInsets();
   const {
     taskId: alarmTaskId,
@@ -52,6 +62,12 @@ export default function ActiveFocusScreen() {
   const activeSession = useFocusStore((s) => s.activeSession);
   const lastCompletedSession = useFocusStore((s) => s.lastCompletedSession);
   const remainingSeconds = useFocusStore((s) => s.remainingSeconds);
+  const pauseRemainingSeconds = useFocusStore((s) => s.pauseRemainingSeconds);
+  const midCheckpointGraceEndsAtMs = useFocusStore((s) => s.midCheckpointGraceEndsAtMs);
+  const midCheckpointGraceRemainingSeconds = useFocusStore(
+    (s) => s.midCheckpointGraceRemainingSeconds,
+  );
+  const midCheckpointStatus = useFocusStore((s) => s.midCheckpointStatus);
   const startSession = useFocusStore((s) => s.startSession);
   const pauseSession = useFocusStore((s) => s.pauseSession);
   const resumeSession = useFocusStore((s) => s.resumeSession);
@@ -67,6 +83,14 @@ export default function ActiveFocusScreen() {
 
   const preferences = useSettingsStore((s) => s.preferences);
   const showToast = useSettingsStore((s) => s.showToast);
+
+  // Fix 3: Keep screen awake through scan -> active timer transition, release safely on leave
+  useEffect(() => {
+    void setNativeKeepScreenOn(true);
+    return () => {
+      void setNativeKeepScreenOn(false);
+    };
+  }, []);
 
   const linkedTask = activeSession?.taskId
     ? (tasks.find((t) => t.id === activeSession.taskId) ?? null)
@@ -124,10 +148,10 @@ export default function ActiveFocusScreen() {
     autoStartTriggeredRef.current = true;
 
     const launchFromAlarm = async () => {
-      const tasks = useTaskStore.getState().tasks;
+      const currentTasks = useTaskStore.getState().tasks;
       const targetTask =
-        (alarmTaskId ? tasks.find((t) => t.id === alarmTaskId) : undefined) ??
-        tasks.find(
+        (alarmTaskId ? currentTasks.find((t) => t.id === alarmTaskId) : undefined) ??
+        currentTasks.find(
           (t) => t.status !== 'completed' && t.status !== 'cancelled' && t.status !== 'missed',
         ) ??
         null;
@@ -135,7 +159,7 @@ export default function ActiveFocusScreen() {
       if (targetTask) {
         const minutes =
           targetTask.estimatedMinutes && targetTask.estimatedMinutes >= 10
-            ? Math.min(targetTask.estimatedMinutes, 90)
+            ? Math.min(targetTask.estimatedMinutes, 240)
             : preferences.focusDefaultMinutes;
 
         await useTaskStore.getState().updateTask(targetTask.id, {
@@ -176,7 +200,16 @@ export default function ActiveFocusScreen() {
     router.replace('/focus/completed');
   }, []);
 
-  useFocusTicker(handleAutoCompleted);
+  const handlePauseExpired = useCallback(() => {
+    showToast(
+      '5-minute pause expired. Session saved as Incomplete / Paused Timeout.',
+      'warning',
+      4500,
+    );
+    router.replace('/focus/completed');
+  }, [showToast]);
+
+  useFocusTicker(handleAutoCompleted, handlePauseExpired);
 
   if (!activeSession) {
     return (
@@ -201,6 +234,16 @@ export default function ActiveFocusScreen() {
   const isSessionRunning = activeSession.status === 'active';
   const isPaused = activeSession.status === 'paused';
 
+  const totalPlannedSeconds = activeSession.plannedDurationMinutes * 60;
+  const elapsedSeconds = Math.max(0, totalPlannedSeconds - remainingSeconds);
+  const lockoutRemaining = getPauseLockoutRemainingSeconds(elapsedSeconds);
+  const maxPauses = getMaxPausesAllowed(activeSession.plannedDurationMinutes);
+  const pausesRemaining = Math.max(0, maxPauses - activeSession.pauseCount);
+  const pauseLocked = isSessionRunning && (lockoutRemaining > 0 || pausesRemaining <= 0);
+
+  const showMidSessionBanner =
+    isSessionRunning && midCheckpointStatus === 'pending' && midCheckpointGraceEndsAtMs !== null;
+
   const triggerHaptic = () => {
     if (Platform.OS !== 'web') {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -210,15 +253,42 @@ export default function ActiveFocusScreen() {
   const handleTogglePause = async () => {
     triggerHaptic();
     if (isSessionRunning) {
-      await pauseSession();
-    } else {
-      await resumeSession();
+      const result = await pauseSession();
+      if (!result.ok) {
+        if (result.reason === 'lockout') {
+          showToast(
+            `Pause unlocks in ${formatMinSec(result.unlockInSeconds)}`,
+            'warning',
+            4000,
+          );
+        } else if (result.reason === 'limit') {
+          showToast(
+            `Pause limit reached (${result.maxPauses}/${result.maxPauses} used for this ${activeSession.plannedDurationMinutes}m session).`,
+            'warning',
+            4000,
+          );
+        }
+      }
+      return;
     }
+    await resumeSession();
   };
 
   const handleOpenAppBlocking = () => {
     triggerHaptic();
     setAppBlockingModalVisible(true);
+  };
+
+  const handleVerifyWorkspaceMidSession = () => {
+    triggerHaptic();
+    router.push({
+      pathname: '/focus/checkpoint',
+      params: {
+        mode: 'mid',
+        taskId: activeSession.taskId ?? '',
+        item: linkedTask?.requiredCheckpointItem ?? 'book',
+      },
+    });
   };
 
   const handleSkipEarly = async () => {
@@ -284,12 +354,46 @@ export default function ActiveFocusScreen() {
             </Pressable>
           </View>
 
+          {/* Version 11 Feature 2: Non-Intrusive 2-Minute Mid-Session Workspace Banner (>= 90m only) */}
+          {showMidSessionBanner ? (
+            <View style={styles.midCheckBanner}>
+              <View style={styles.midCheckHeader}>
+                <View style={styles.midCheckTitleRow}>
+                  <AppIcon name="camera" size={18} color="#ffc83d" />
+                  <Text style={[Typography.bodySemiBold, { color: '#ffc83d', flex: 1 }]}>
+                    Mid-Session Workspace Check
+                  </Text>
+                </View>
+                <View style={styles.graceBadge}>
+                  <Text style={[Typography.small, { color: '#ffc83d', fontWeight: '800' }]}>
+                    {formatMinSec(midCheckpointGraceRemainingSeconds)}
+                  </Text>
+                </View>
+              </View>
+              <Text style={[Typography.small, { color: 'rgba(255,255,255,0.85)' }]}>
+                Tap Verify Workspace within 2 minutes. Your focus timer continues uninterrupted.
+              </Text>
+              <PrimaryButton
+                title="Verify Workspace"
+                icon="camera"
+                tone="energy"
+                onPress={handleVerifyWorkspaceMidSession}
+              />
+            </View>
+          ) : null}
+
           {/* Task Header */}
           <View style={styles.taskHeader}>
             <Text style={[Typography.eyebrow, styles.eyebrow]}>Focusing on</Text>
             <Text style={[Typography.h2, styles.taskTitle]} numberOfLines={2}>
               {activeSession.taskTitleSnapshot}
             </Text>
+            <View style={styles.pauseQuotaPill}>
+              <AppIcon name="clock" size={12} color="rgba(255,255,255,0.78)" />
+              <Text style={[Typography.small, { color: 'rgba(255,255,255,0.82)' }]}>
+                Pauses left: {pausesRemaining}/{maxPauses}
+              </Text>
+            </View>
           </View>
 
           {/* Authoritative Timestamp Countdown Ring */}
@@ -302,16 +406,40 @@ export default function ActiveFocusScreen() {
             />
           </View>
 
-          <Text style={[Typography.body, styles.statusCaption]}>
-            {isPaused
-              ? 'Timer paused — your remaining seconds are safely persisted.'
-              : 'Stay with your task. Switching apps will not lose your timer.'}
-          </Text>
+          {/* Version 11 Feature 1: Visible 05:00 Pause Break Countdown */}
+          {isPaused ? (
+            <View style={styles.pauseCountdownBox}>
+              <View style={styles.pauseCountdownRow}>
+                <AppIcon name="clock" size={16} color="#ffc83d" />
+                <Text style={[Typography.bodySemiBold, { color: '#ffc83d' }]}>
+                  Pause Time Remaining: {formatMinSec(pauseRemainingSeconds)}
+                </Text>
+              </View>
+              <Text style={[Typography.small, styles.pauseSubNote]}>
+                App blocking stays active during your break. Return before 00:00 or your session
+                will end as Incomplete / Paused Timeout.
+              </Text>
+            </View>
+          ) : (
+            <Text style={[Typography.body, styles.statusCaption]}>
+              Stay with your task. Switching apps will not lose your timer.
+            </Text>
+          )}
 
           {/* Controls */}
           <View style={styles.controlsWrap}>
             <SessionControlBar
               isRunning={isSessionRunning}
+              pauseLocked={pauseLocked}
+              pauseLabel={
+                isSessionRunning
+                  ? lockoutRemaining > 0
+                    ? 'Pause (Locked)'
+                    : pausesRemaining <= 0
+                      ? 'No Pauses Left'
+                      : 'Pause'
+                  : 'Resume'
+              }
               onTogglePause={() => void handleTogglePause()}
               onEndSession={openEndModal}
               onOpenAppBlocking={handleOpenAppBlocking}
@@ -320,7 +448,7 @@ export default function ActiveFocusScreen() {
         </View>
       </ScrollView>
 
-      {/* Dedicated App Blocking Settings Modal (Guard Icon -> App Blocking ONLY) */}
+      {/* Dedicated App Blocking Settings Modal */}
       <AppBlockingSettingsModal
         visible={appBlockingModalVisible}
         onClose={() => setAppBlockingModalVisible(false)}
@@ -395,9 +523,37 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: 'rgba(255,255,255,0.1)',
   },
+  midCheckBanner: {
+    width: '100%',
+    marginTop: Spacing.lg,
+    padding: Spacing.md + 2,
+    borderRadius: Radii.lg,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 200, 61, 0.48)',
+    backgroundColor: 'rgba(255, 200, 61, 0.12)',
+    gap: Spacing.sm,
+  },
+  midCheckHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.sm,
+  },
+  midCheckTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
+    flex: 1,
+  },
+  graceBadge: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: Radii.full,
+    backgroundColor: 'rgba(255, 200, 61, 0.18)',
+  },
   taskHeader: {
     alignItems: 'center',
-    marginTop: Spacing.xxl,
+    marginTop: Spacing.xl,
     gap: 6,
   },
   eyebrow: {
@@ -408,8 +564,38 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     maxWidth: 320,
   },
+  pauseQuotaPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: Radii.full,
+    backgroundColor: 'rgba(255,255,255,0.1)',
+    marginTop: 2,
+  },
   timerContainer: {
-    marginVertical: Spacing.xxl,
+    marginVertical: Spacing.xl,
+  },
+  pauseCountdownBox: {
+    width: '100%',
+    padding: Spacing.md + 2,
+    borderRadius: Radii.lg,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 200, 61, 0.45)',
+    backgroundColor: 'rgba(255, 200, 61, 0.12)',
+    alignItems: 'center',
+    gap: 6,
+  },
+  pauseCountdownRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  pauseSubNote: {
+    color: 'rgba(255,255,255,0.8)',
+    textAlign: 'center',
+    lineHeight: 18,
   },
   statusCaption: {
     color: 'rgba(255,255,255,0.72)',
@@ -417,7 +603,7 @@ const styles = StyleSheet.create({
     maxWidth: 300,
   },
   controlsWrap: {
-    marginTop: Spacing.xxxl,
+    marginTop: Spacing.xxl,
     width: '100%',
   },
 });
