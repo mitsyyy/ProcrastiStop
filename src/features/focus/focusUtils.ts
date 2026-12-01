@@ -3,11 +3,12 @@ import type { SessionStatus } from '@/types/focus';
 export const ALLOWED_SESSION_TRANSITIONS: Record<SessionStatus, SessionStatus[]> = {
   planned: ['active', 'missed', 'cancelled'],
   active: ['paused', 'checkpoint', 'completed', 'skipped', 'missed', 'cancelled'],
-  paused: ['active', 'checkpoint', 'completed', 'skipped', 'missed', 'cancelled'],
+  paused: ['active', 'checkpoint', 'completed', 'skipped', 'missed', 'paused_timeout', 'cancelled'],
   checkpoint: ['active', 'paused', 'completed', 'skipped', 'missed', 'cancelled'],
   completed: [],
   skipped: [],
   missed: [],
+  paused_timeout: [],
   cancelled: [],
 };
 

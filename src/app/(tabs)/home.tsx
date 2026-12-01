@@ -16,6 +16,7 @@ import { SectionHeader } from '@/components/ui/SectionHeader';
 import { Layout, Radii, Shadows, Spacing, Typography } from '@/constants/theme';
 import { useAnalytics } from '@/features/analytics/useAnalytics';
 import { getSessionRemainingRatio } from '@/features/focus/focusUtils';
+import { formatMinSec } from '@/features/focus/pausePolicy';
 import { useReminders } from '@/features/notifications/useReminders';
 import { sortTasks } from '@/features/tasks/taskUtils';
 import { useAppTheme } from '@/hooks/useAppTheme';
@@ -95,7 +96,7 @@ export default function HomeScreen() {
     ? getSessionRemainingRatio(heroPlannedMinutes, heroRemainingSeconds)
     : 1;
 
-  const firstName = user?.fullName.split(' ')[0] ?? 'there';
+  const displayName = user?.displayName ?? 'there';
   const todayIndex = (new Date().getDay() + 6) % 7;
   const maxDailyMins = Math.max(
     45,
@@ -123,7 +124,7 @@ export default function HomeScreen() {
                 {formatTodayHeaderDate()}
               </Text>
               <Text style={[Typography.h1, { color: palette.text, marginTop: 4 }]}>
-                {getGreeting()}, {firstName}.
+                {getGreeting()}, {displayName}.
               </Text>
               <Text style={[Typography.body, { color: palette.textMuted, marginTop: 2 }]}>
                 Protect your time for what matters today.
@@ -288,7 +289,27 @@ export default function HomeScreen() {
               <Pressable
                 onPress={() => {
                   if (isSessionRunning) {
-                    void pauseSession();
+                    void pauseSession().then((res) => {
+                      if (!res.ok) {
+                        if (res.reason === 'lockout') {
+                          useSettingsStore
+                            .getState()
+                            .showToast(
+                              `Pause unlocks in ${formatMinSec(res.unlockInSeconds)}`,
+                              'warning',
+                              4000,
+                            );
+                        } else if (res.reason === 'limit') {
+                          useSettingsStore
+                            .getState()
+                            .showToast(
+                              `Pause limit reached (${res.maxPauses}/${res.maxPauses} used).`,
+                              'warning',
+                              4000,
+                            );
+                        }
+                      }
+                    });
                   } else if (activeSession?.status === 'paused') {
                     void resumeSession();
                   } else {
