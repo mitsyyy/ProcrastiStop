@@ -40,6 +40,15 @@ export function useAppHydration() {
 
     void useSettingsStore.getState().hydrateLocalFlags();
 
+    // Fix 3: If launched directly via an incoming alarm deep-link, unblock rendering immediately
+    // so AI Camera Gate opens with zero 5-second splash stall.
+    void Linking.getInitialURL().then((initialUrl) => {
+      if (!mounted || !initialUrl) return;
+      if (initialUrl.includes('/focus/checkpoint') || initialUrl.includes('alarm=1')) {
+        useSettingsStore.getState().setHydrated(true);
+      }
+    });
+
     const authUnsub = subscribeFirebaseAuthState((firebaseUser) => {
       void (async () => {
         clearScopedListeners();

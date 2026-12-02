@@ -1,6 +1,6 @@
 import { Redirect, router, useLocalSearchParams } from 'expo-router';
-import { useState } from 'react';
-import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useState } from 'react';
+import { Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppIcon, type AppIconName } from '@/components/ui/AppIcon';
@@ -8,7 +8,6 @@ import { PrimaryButton } from '@/components/ui/PrimaryButton';
 import { ScreenBackground } from '@/components/ui/ScreenBackground';
 import { Layout, Radii, Shadows, Spacing, Typography } from '@/constants/theme';
 import { useAppTheme } from '@/hooks/useAppTheme';
-import { getCriticalPermissionsSnapshot } from '@/services/native/focusOverlayPermissions';
 import { useSettingsStore } from '@/store/settingsStore';
 
 interface OnboardingSlide {
@@ -25,21 +24,21 @@ const SLIDES: OnboardingSlide[] = [
     eyebrow: 'Tasks & Deadlines',
     title: 'Your time deserves protection.',
     body: 'Organize deadlines clearly, spotlight overdue or due-soon tasks, and pair every priority with a dedicated focus block.',
-    permissionNote: 'Works offline with local storage — no account setup required until you choose.',
+    permissionNote: 'Your tasks, sessions, and preferences sync securely in real time with Firebase.',
   },
   {
     icon: 'phone',
-    eyebrow: 'Focus & Blocker Preview',
+    eyebrow: 'Focus & App Blocker',
     title: 'Take control of distractions.',
-    body: 'Choose distracting Android apps to restrict during focus sessions. Stage 1 provides an honest frontend simulation ready for native Android services.',
+    body: 'Choose distracting Android apps to restrict during active focus sessions with a live distraction shield.',
     permissionNote: 'Usage Access & Display Over Other Apps are explained only when you configure the blocker.',
   },
   {
     icon: 'camera',
-    eyebrow: 'Optional Checkpoints',
+    eyebrow: 'AI Camera Checkpoints',
     title: 'Stay grounded in your workspace.',
-    body: 'Use optional camera checkpoints to detect broad desk items like a book or laptop. Captured frames stay private and are never saved by default.',
-    permissionNote: 'Camera access is strictly optional and only requested if you open a checkpoint.',
+    body: 'Use on-device AI camera checkpoints to verify desk items like a book or laptop. Captured frames stay private and are deleted immediately.',
+    permissionNote: 'Camera access stays strictly on-device with zero uploaded or stored photos.',
   },
 ];
 
@@ -53,24 +52,59 @@ export default function IndexGateScreen() {
   const onboardingCompleted = useSettingsStore((s) => s.onboardingCompleted);
   const user = useSettingsStore((s) => s.user);
   const completeOnboarding = useSettingsStore((s) => s.completeOnboarding);
-  const completePermissionOnboarding = useSettingsStore((s) => s.completePermissionOnboarding);
-  const signInDemo = useSettingsStore((s) => s.signInDemo);
 
   const [page, setPage] = useState(0);
+  // Fix 3: Detect incoming alarm deep-link before redirecting to Home so Home Dashboard never flashes
+  const [alarmRedirectUrl, setAlarmRedirectUrl] = useState<string | null>(null);
+  const [checkedAlarmIntent, setCheckedAlarmIntent] = useState(false);
 
-  if (!hydrated) {
+  useEffect(() => {
+    let active = true;
+    void Linking.getInitialURL()
+      .then((url) => {
+        if (!active) return;
+        if (url && (url.includes('/focus/checkpoint') || url.includes('alarm=1'))) {
+          setAlarmRedirectUrl(url);
+        }
+        setCheckedAlarmIntent(true);
+      })
+      .catch(() => {
+        if (active) setCheckedAlarmIntent(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (alarmRedirectUrl) {
+    let parsedTaskId = '';
+    let parsedItem = 'book';
+    try {
+      const parsed = new URL(alarmRedirectUrl);
+      parsedTaskId = parsed.searchParams.get('taskId') ?? '';
+      parsedItem = parsed.searchParams.get('item') ?? 'book';
+    } catch {
+      // Fallback to default alarm checkpoint params
+    }
     return (
-      <ScreenBackground variant="home">
-        <View style={styles.splashCenter}>
-          <View style={[styles.brandBadge, { backgroundColor: palette.primary }]}>
-            <AppIcon name="target" size={28} color="#ffffff" />
-          </View>
-          <Text style={[Typography.h2, { color: palette.text, marginTop: Spacing.md }]}>
-            ProcrastiStop
-          </Text>
-        </View>
-      </ScreenBackground>
+      <Redirect
+        href={
+          {
+            pathname: '/focus/checkpoint',
+            params: {
+              mode: 'gate',
+              alarm: '1',
+              ...(parsedTaskId ? { taskId: parsedTaskId } : {}),
+              item: parsedItem,
+            },
+          } as never
+        }
+      />
     );
+  }
+
+  if (!hydrated || !checkedAlarmIntent) {
+    return <ScreenBackground variant="home"><View style={styles.splashCenter} /></ScreenBackground>;
   }
 
   if (onboardingCompleted && !isPreview) {
@@ -103,21 +137,6 @@ export default function IndexGateScreen() {
       return;
     }
     router.replace('/(auth)/register');
-  };
-
-  const handleDemoQuickStart = async () => {
-    await signInDemo();
-    if (Platform.OS !== 'web') {
-      const snap = await getCriticalPermissionsSnapshot();
-      const needsNotifications = snap.notifications.status !== 'granted';
-      const needsOverlay = Platform.OS === 'android' && snap.overlay !== 'granted';
-      if (needsNotifications || needsOverlay) {
-        router.replace('/(auth)/permissions');
-        return;
-      }
-    }
-    await completePermissionOnboarding();
-    router.replace('/(tabs)/home');
   };
 
   return (
@@ -229,9 +248,9 @@ export default function IndexGateScreen() {
               />
 
               {!isPreview ? (
-                <Pressable onPress={handleDemoQuickStart} style={styles.demoLink}>
+                <Pressable onPress={handleSkip} style={styles.signInLink}>
                   <Text style={[Typography.caption, { color: palette.accentMint, fontWeight: '700' }]}>
-                    Continue with Demo Account
+                    Already have an account? Sign in
                   </Text>
                 </Pressable>
               ) : null}
@@ -357,7 +376,7 @@ const styles = StyleSheet.create({
   ctaStack: {
     gap: Spacing.sm,
   },
-  demoLink: {
+  signInLink: {
     alignItems: 'center',
     paddingVertical: Spacing.sm,
   },
