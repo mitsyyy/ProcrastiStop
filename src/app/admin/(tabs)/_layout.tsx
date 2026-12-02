@@ -11,6 +11,7 @@ type TabBarProps = Parameters<NonNullable<ComponentProps<typeof Tabs>['tabBar']>
 
 const ADMIN_TAB_META: Record<string, { label: string; icon: AppIconName }> = {
   overview: { label: 'Overview', icon: 'home' },
+  analytics: { label: 'Analytics', icon: 'chart' },
   users: { label: 'Users', icon: 'user' },
   logs: { label: 'Logs', icon: 'clock' },
   policies: { label: 'Policies', icon: 'shield' },
@@ -110,6 +111,7 @@ export default function AdminTabsLayout() {
       tabBar={(props) => <AdminBottomTabBar {...props} />}
     >
       <Tabs.Screen name="overview" options={{ title: 'Overview' }} />
+      <Tabs.Screen name="analytics" options={{ title: 'Analytics' }} />
       <Tabs.Screen name="users" options={{ title: 'Users' }} />
       <Tabs.Screen name="logs" options={{ title: 'Logs' }} />
       <Tabs.Screen name="policies" options={{ title: 'Policies' }} />
