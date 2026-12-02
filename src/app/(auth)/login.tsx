@@ -2,6 +2,7 @@ import { router } from 'expo-router';
 import { useState } from 'react';
 import {
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -15,11 +16,13 @@ import { AppIcon } from '@/components/ui/AppIcon';
 import { IconButton } from '@/components/ui/IconButton';
 import { PrimaryButton } from '@/components/ui/PrimaryButton';
 import { ScreenBackground } from '@/components/ui/ScreenBackground';
+import { SecondaryButton } from '@/components/ui/SecondaryButton';
 import { TextField } from '@/components/ui/TextField';
 import { Layout, Radii, Shadows, Spacing, Typography } from '@/constants/theme';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import {
   formatFirebaseAuthError,
+  sendFirebasePasswordReset,
 } from '@/services/firebase/authService';
 import { getMissingFirebaseEnvVars, isFirebaseConfigured } from '@/services/firebase/config';
 import { getCriticalPermissionsSnapshot } from '@/services/native/focusOverlayPermissions';
@@ -41,7 +44,48 @@ export default function LoginScreen() {
   const [authError, setAuthError] = useState<string | undefined>(undefined);
   const [submitting, setSubmitting] = useState(false);
 
+  const [forgotOpen, setForgotOpen] = useState(false);
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetSubmitted, setResetSubmitted] = useState(false);
+  const [resetSending, setResetSending] = useState(false);
+  const [resetSent, setResetSent] = useState(false);
+  const [resetError, setResetError] = useState<string | undefined>(undefined);
 
+  const emailCheck = validateEmail(email);
+  const passwordCheck = validatePassword(password);
+  const resetEmailCheck = validateEmail(resetEmail);
+  const missingEnvVars = isFirebaseConfigured ? [] : getMissingFirebaseEnvVars();
+
+  const openForgotModal = () => {
+    setResetEmail(email.trim());
+    setResetSubmitted(false);
+    setResetSent(false);
+    setResetError(undefined);
+    setForgotOpen(true);
+  };
+
+  const closeForgotModal = () => {
+    if (resetSending) return;
+    setForgotOpen(false);
+  };
+
+  const handleSendPasswordReset = async () => {
+    setResetSubmitted(true);
+    setResetError(undefined);
+
+    if (!resetEmailCheck.valid) return;
+
+    setResetSending(true);
+    try {
+      await sendFirebasePasswordReset(resetEmail);
+      setResetSent(true);
+      showToast('Password reset link sent. Check your inbox and spam folder.', 'success', 4500);
+    } catch (err) {
+      setResetError(err instanceof Error ? err.message : 'Unable to send reset link right now.');
+    } finally {
+      setResetSending(false);
+    }
+  };
 
   const routeStandardUserAfterAuth = async () => {
     if (Platform.OS === 'web') {
@@ -186,6 +230,17 @@ export default function LoginScreen() {
                   }
                 />
 
+                <Pressable
+                  onPress={openForgotModal}
+                  style={styles.forgotLink}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Forgot password"
+                >
+                  <Text style={[Typography.small, { color: palette.accentMint, fontWeight: '700' }]}>
+                    Forgot password?
+                  </Text>
+                </Pressable>
               </View>
 
               <PrimaryButton
@@ -223,6 +278,125 @@ export default function LoginScreen() {
         </ScrollView>
       </KeyboardAvoidingView>
 
+      <Modal
+        visible={forgotOpen}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={closeForgotModal}
+      >
+        <KeyboardAvoidingView
+          style={styles.modalOverlay}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
+          <Pressable
+            style={[StyleSheet.absoluteFill, { backgroundColor: palette.overlayBackdrop }]}
+            onPress={closeForgotModal}
+          />
+          <View
+            style={[
+              styles.modalCard,
+              Shadows.card,
+              {
+                backgroundColor: palette.mode === 'dark' ? '#0b251e' : palette.surfaceElevated,
+                borderColor: palette.border,
+              },
+            ]}
+          >
+            <View style={styles.modalHeader}>
+              <View style={[styles.modalIconWrap, { backgroundColor: palette.sageTint }]}>
+                <AppIcon
+                  name={resetSent ? 'check' : 'lock'}
+                  size={20}
+                  color={palette.accentMint}
+                />
+              </View>
+              <View style={styles.flexOne}>
+                <Text style={[Typography.h3, { color: palette.text }]}>
+                  {resetSent ? 'Check your email' : 'Reset password'}
+                </Text>
+                <Text style={[Typography.small, { color: palette.textMuted }]}>
+                  {resetSent
+                    ? 'Password recovery email sent'
+                    : 'We’ll email you a secure reset link'}
+                </Text>
+              </View>
+              <Pressable
+                onPress={closeForgotModal}
+                hitSlop={10}
+                accessibilityRole="button"
+                accessibilityLabel="Close password reset modal"
+              >
+                <AppIcon name="close" size={18} color={palette.textMuted} />
+              </Pressable>
+            </View>
+
+            {resetSent ? (
+              <View style={styles.modalBody}>
+                <View
+                  style={[
+                    styles.sentNotice,
+                    { backgroundColor: palette.successSoft, borderColor: palette.border },
+                  ]}
+                >
+                  <Text style={[Typography.caption, { color: palette.text }]}>
+                    If an account exists for{' '}
+                    <Text style={{ fontWeight: '700' }}>{resetEmail.trim().toLowerCase()}</Text>, we
+                    sent a password reset link. Open the link in your inbox (or spam folder) to set
+                    a new password, then sign in again.
+                  </Text>
+                </View>
+
+                <PrimaryButton
+                  title="Back to sign in"
+                  tone="energy"
+                  onPress={() => {
+                    if (resetEmail.trim()) {
+                      setEmail(resetEmail.trim().toLowerCase());
+                    }
+                    setForgotOpen(false);
+                  }}
+                />
+              </View>
+            ) : (
+              <View style={styles.modalBody}>
+                <TextField
+                  label="Account email"
+                  placeholder="you@procrastistop.app"
+                  icon="mail"
+                  value={resetEmail}
+                  onChangeText={(val) => {
+                    setResetEmail(val);
+                    if (resetError) setResetError(undefined);
+                  }}
+                  keyboardType="email-address"
+                  autoCapitalize="none"
+                  error={
+                    resetError ??
+                    (resetSubmitted && !resetEmailCheck.valid ? resetEmailCheck.error : undefined)
+                  }
+                />
+
+                <View style={styles.modalActions}>
+                  <PrimaryButton
+                    title="Send reset link"
+                    tone="energy"
+                    onPress={handleSendPasswordReset}
+                    loading={resetSending}
+                    disabled={resetSending || !isFirebaseConfigured}
+                  />
+                  <SecondaryButton
+                    title="Cancel"
+                    fullWidth
+                    disabled={resetSending}
+                    onPress={closeForgotModal}
+                  />
+                </View>
+              </View>
+            )}
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </ScreenBackground>
   );
 }
