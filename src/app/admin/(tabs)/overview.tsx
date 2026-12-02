@@ -1,6 +1,6 @@
 import { router } from 'expo-router';
 import { useMemo } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppIcon } from '@/components/ui/AppIcon';
@@ -178,6 +178,27 @@ export default function AdminOverviewScreen() {
             </Card>
           </View>
 
+          {/* Quick link to Effectiveness Analytics */}
+          <Pressable
+            onPress={() => router.navigate('/admin/(tabs)/analytics' as never)}
+            accessibilityRole="button"
+            accessibilityLabel="Open Effectiveness Analytics"
+          >
+            <Card style={styles.navCard}>
+              <View style={[styles.navIconWrap, { backgroundColor: palette.sageTint }]}>
+                <AppIcon name="chart" size={20} color={palette.accentMint} />
+              </View>
+              <View style={styles.flexOne}>
+                <Text style={[Typography.bodySemiBold, { color: palette.text }]}>
+                  App Effectiveness Analytics
+                </Text>
+                <Text style={[Typography.small, { color: palette.textMuted }]}>
+                  View Effectiveness Index, duration brackets, blocker impact &amp; AI gate rates
+                </Text>
+              </View>
+              <AppIcon name="chevron" size={18} color={palette.textMuted} />
+            </Card>
+          </Pressable>
 
           {/* Runtime Health */}
           <Card style={styles.detailCard}>
