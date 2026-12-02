@@ -1,5 +1,6 @@
 import {
   onAuthStateChanged,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signOut as firebaseSignOut,
   type Unsubscribe,
@@ -156,6 +157,26 @@ export async function signOutFromFirebase(): Promise<void> {
   }
 }
 
+export async function sendFirebasePasswordReset(email: string): Promise<void> {
+  if (!isFirebaseConfigured) {
+    throw new Error('Firebase is not configured yet. Check your environment keys.');
+  }
+  const auth = getFirebaseAuth();
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail) {
+    throw new Error('Enter your email address to receive a password reset link.');
+  }
+  try {
+    await sendPasswordResetEmail(auth, cleanEmail);
+  } catch (error) {
+    const code = (error as { code?: string })?.code ?? '';
+    // Avoid account enumeration if an email is not registered
+    if (code === 'auth/user-not-found') {
+      return;
+    }
+    throw new Error(formatFirebaseAuthError(error));
+  }
+}
 
 export function subscribeFirebaseAuthState(
   callback: (firebaseUser: FirebaseAuthUser | null) => void,
