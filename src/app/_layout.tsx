@@ -22,6 +22,7 @@ import { AppState, Linking, Platform } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { Toast } from '@/components/ui/Toast';
+import { computeSafePauseRescheduleIso } from '@/features/focus/pausePolicy';
 import {
   findTaskDueForAutoStart,
   formatTimeShort,
@@ -49,6 +50,8 @@ import {
   dismissDeliveredNotifications,
   dismissNotificationById,
   ensureAndroidNotificationChannel,
+  PAUSE_ACTION_RESCHEDULE,
+  PAUSE_ACTION_RESUME_NOW,
   PRE_SESSION_ACTION_ON_THE_GO,
   PRE_SESSION_ACTION_READY,
   PRE_SESSION_ACTION_SNOOZE,
@@ -86,7 +89,8 @@ export default function RootLayout() {
     }
   }, [pathname]);
 
-  const ready = (fontsLoaded || Boolean(fontError)) && hydrated;
+  const isCheckpointLaunch = pathname.startsWith('/focus/checkpoint');
+  const ready = (fontsLoaded || Boolean(fontError)) && (hydrated || isCheckpointLaunch);
 
   useAutoSessionEscalation(ready);
 
@@ -99,6 +103,7 @@ export default function RootLayout() {
       curPath.startsWith('/permissions') ||
       curPath.startsWith('/login') ||
       curPath.startsWith('/register') ||
+      curPath.startsWith('/verify-otp') ||
       curPath.startsWith('/admin') ||
       curPath.startsWith('/focus/checkpoint')
     ) {
@@ -329,6 +334,106 @@ export default function RootLayout() {
     [],
   );
 
+  /**
+   * Version 11 Feature 1: Handles Pause Timeout (05:00) notification quick actions:
+   * - Resume Now: starts a fresh session with the remaining minutes immediately
+   * - Reschedule: pushes remaining minutes forward (+30m / +15m) without crossing hard deadline
+   */
+  const handlePauseExpiredAction = useCallback(
+    async (
+      actionId: string,
+      taskId?: string,
+      taskTitleRaw?: string,
+      remainingMinutesRaw?: string | number,
+      notifId?: string,
+    ) => {
+      if (notifId) {
+        await dismissNotificationById(notifId);
+      }
+      await clearStaleLastNotificationResponse();
+
+      const settingsState = useSettingsStore.getState();
+      if (settingsState.user?.role === 'admin') return;
+
+      const prefs = settingsState.preferences;
+      const showToast = settingsState.showToast;
+      const focusState = useFocusStore.getState();
+      const tasks = useTaskStore.getState().tasks;
+      const now = new Date();
+
+      const targetTask = taskId ? (tasks.find((t) => t.id === taskId) ?? null) : null;
+      const parsedRemaining = Number(remainingMinutesRaw);
+      const remainingMinutes =
+        Number.isFinite(parsedRemaining) && parsedRemaining > 0
+          ? Math.round(parsedRemaining)
+          : targetTask
+            ? getTaskSessionDurationMinutes(targetTask, prefs.focusDefaultMinutes)
+            : prefs.focusDefaultMinutes || 45;
+      const label = targetTask?.title || taskTitleRaw || 'Focus Session';
+
+      if (actionId === PAUSE_ACTION_RESUME_NOW) {
+        const hasLiveSession =
+          focusState.activeSession?.status === 'active' ||
+          focusState.activeSession?.status === 'paused';
+        if (hasLiveSession) {
+          router.replace('/focus/active');
+          return;
+        }
+
+        if (targetTask) {
+          await useTaskStore.getState().updateTask(targetTask.id, {
+            status: 'in_progress',
+            needsRescheduling: false,
+            rescheduledStartAt: null,
+            lastAutoStartedDate: getLocalDateKey(now),
+          });
+        }
+
+        await focusState.startSession({
+          taskId: targetTask?.id ?? null,
+          taskTitleSnapshot: label,
+          plannedDurationMinutes: Math.max(1, remainingMinutes),
+          checkpointEnabled: prefs.checkpointEnabled,
+        });
+        showToast(`Resumed "${label}" (${Math.max(1, remainingMinutes)}m remaining).`, 'success');
+        router.replace('/focus/active');
+        return;
+      }
+
+      if (actionId === PAUSE_ACTION_RESCHEDULE) {
+        if (!targetTask) {
+          showToast('Task not found. Start a fresh session from Focus whenever ready.', 'warning');
+          return;
+        }
+        const safeSlot = computeSafePauseRescheduleIso(
+          targetTask.deadline,
+          Math.max(1, remainingMinutes),
+          now.getTime(),
+        );
+        if (!safeSlot) {
+          showToast(
+            'Cannot reschedule past the hard deadline. Resume now to finish on time.',
+            'warning',
+          );
+          return;
+        }
+
+        const nextStartMs = new Date(safeSlot.rescheduledIso).getTime();
+        await useTaskStore.getState().updateTask(targetTask.id, {
+          rescheduledStartAt: safeSlot.rescheduledIso,
+          needsRescheduling: false,
+          lastAutoStartedDate: getLocalDateKey(now),
+        });
+        await clearPendingAlarmIntent(targetTask.id, nextStartMs);
+        showToast(
+          `Rescheduled "${targetTask.title}" (${Math.max(1, remainingMinutes)}m) +${safeSlot.offsetMinutes}m to ${formatTimeShort(new Date(nextStartMs))}.`,
+          'info',
+        );
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     if (ready) {
       void SplashScreen.hideAsync();
@@ -347,14 +452,13 @@ export default function RootLayout() {
     document.head.appendChild(styleEl);
   }, []);
 
-  // Version 9 Item #8: Listen for real native Android App Blocker interceptions and immediately
-  // present the App Blocked Shield over the active focus timer.
+  // Version 9 Item #8 + Version 11 Feature 1: Keep App Blocker shield active during BOTH active focus AND 5-min pause
   useEffect(() => {
     if (!ready || Platform.OS !== 'android') return;
 
     const handleInterception = (pkg: string, appName: string) => {
       const session = useFocusStore.getState().activeSession;
-      if (!session || session.status !== 'active') return;
+      if (!session || (session.status !== 'active' && session.status !== 'paused')) return;
       void useFocusStore.getState().recordInterruption();
       // When Display Over Other Apps is granted, the native StayFree WindowManager overlay
       // shield already covers the blocked app directly; only open the in-app fallback modal
@@ -422,11 +526,21 @@ export default function RootLayout() {
       const data = response.notification.request.content.data;
       const kind = typeof data?.kind === 'string' ? data.kind : undefined;
       const taskId = typeof data?.taskId === 'string' ? data.taskId : undefined;
+      const taskTitle = typeof data?.taskTitle === 'string' ? data.taskTitle : undefined;
+      const remainingMinutes =
+        typeof data?.remainingMinutes === 'string' || typeof data?.remainingMinutes === 'number'
+          ? data.remainingMinutes
+          : undefined;
       const scheduledStartMs =
         typeof data?.scheduledStartMs === 'string' || typeof data?.scheduledStartMs === 'number'
           ? data.scheduledStartMs
           : undefined;
       const targetRoute = typeof data?.route === 'string' ? data.route : undefined;
+
+      if (actionId === PAUSE_ACTION_RESUME_NOW || actionId === PAUSE_ACTION_RESCHEDULE) {
+        await handlePauseExpiredAction(actionId, taskId, taskTitle, remainingMinutes, notifId);
+        return;
+      }
 
       if (
         actionId === PRE_SESSION_ACTION_READY ||
@@ -443,7 +557,7 @@ export default function RootLayout() {
         router.push(targetRoute as never);
       }
     })();
-  }, [ready, launchAutoStartAlarm, handlePreSessionAction]);
+  }, [ready, launchAutoStartAlarm, handlePreSessionAction, handlePauseExpiredAction]);
 
   // Handle native deep-link action buttons from SwipeKillAlarmReceiver 5-min pre-warning
   useEffect(() => {
@@ -500,11 +614,21 @@ export default function RootLayout() {
       const data = response.notification.request.content.data;
       const kind = typeof data?.kind === 'string' ? data.kind : undefined;
       const taskId = typeof data?.taskId === 'string' ? data.taskId : undefined;
+      const taskTitle = typeof data?.taskTitle === 'string' ? data.taskTitle : undefined;
+      const remainingMinutes =
+        typeof data?.remainingMinutes === 'string' || typeof data?.remainingMinutes === 'number'
+          ? data.remainingMinutes
+          : undefined;
       const scheduledStartMs =
         typeof data?.scheduledStartMs === 'string' || typeof data?.scheduledStartMs === 'number'
           ? data.scheduledStartMs
           : undefined;
       const targetRoute = typeof data?.route === 'string' ? data.route : undefined;
+
+      if (actionId === PAUSE_ACTION_RESUME_NOW || actionId === PAUSE_ACTION_RESCHEDULE) {
+        void handlePauseExpiredAction(actionId, taskId, taskTitle, remainingMinutes, notifId);
+        return;
+      }
 
       if (
         actionId === PRE_SESSION_ACTION_READY ||
@@ -529,7 +653,7 @@ export default function RootLayout() {
       receivedSub.remove();
       responseSub.remove();
     };
-  }, [launchAutoStartAlarm, handlePreSessionAction]);
+  }, [launchAutoStartAlarm, handlePreSessionAction, handlePauseExpiredAction]);
 
   if (!ready) {
     return null;
@@ -542,15 +666,16 @@ export default function RootLayout() {
         <Stack.Screen name="index" />
         <Stack.Screen name="(auth)/login" />
         <Stack.Screen name="(auth)/register" />
+        <Stack.Screen name="(auth)/verify-otp" />
         <Stack.Screen name="(auth)/permissions" />
         <Stack.Screen name="(tabs)" />
-        <Stack.Screen name="admin/index" />
+        <Stack.Screen name="admin" />
         <Stack.Screen name="tasks/create" />
         <Stack.Screen name="tasks/[taskId]" />
         <Stack.Screen name="tasks/edit/[taskId]" />
         <Stack.Screen name="focus/setup" />
         <Stack.Screen name="focus/active" />
-        <Stack.Screen name="focus/checkpoint" />
+        <Stack.Screen name="focus/checkpoint" options={{ animation: 'none' }} />
         <Stack.Screen name="focus/completed" />
       </Stack>
       <Toast />
