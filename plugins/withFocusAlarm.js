@@ -4359,6 +4359,7 @@ module.exports = function withFocusAlarm(config) {
         newSrc: [
           '    val isIncomingAlarm = intent?.data?.getQueryParameter("alarm") == "1" || intent?.data?.getQueryParameter("autoStart") == "1"',
           '    if (isIncomingAlarm) {',
+          '      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)',
           '      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {',
           '        setShowWhenLocked(true)',
           '        setTurnScreenOn(true)',
@@ -4386,7 +4387,8 @@ module.exports = function withFocusAlarm(config) {
             '      return',
             '    }',
             '    if (FocusExitLockController.isAlarmGateIntent(intent)) {',
-              '    }',
+            '      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)',
+            '    }',
             '    FocusExitLockController.markAlarmTokenHandled(applicationContext, intent)',
             '    setIntent(intent)',
             '    super.onNewIntent(intent)',

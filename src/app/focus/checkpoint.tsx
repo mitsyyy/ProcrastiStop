@@ -1,5 +1,6 @@
 import { type CameraType, type CameraView, useCameraPermissions } from 'expo-camera';
 import * as Haptics from 'expo-haptics';
+import { useKeepAwake } from 'expo-keep-awake';
 import { router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -72,6 +73,7 @@ function readSingleParam(value: string | string[] | undefined): string | undefin
 
 export default function CameraCheckpointScreen() {
   // Version 11 Fix 3: Keep display strictly awake throughout camera scanning & transition
+  useKeepAwake();
 
   const palette = useAppTheme();
   const insets = useSafeAreaInsets();

@@ -5,6 +5,7 @@ interface FocusExitLockNativeModule {
   disableAlarmExitLock: () => Promise<boolean>;
   suppressExitLockTemporarily: (durationMs: number) => Promise<boolean>;
   clearPendingAlarmIntent?: (taskId: string, nextScheduledStartMs: number) => Promise<boolean>;
+  setKeepScreenOn?: (keepAwake: boolean) => Promise<boolean>;
 }
 
 const nativeExitLock = NativeModules.FocusExitLock as FocusExitLockNativeModule | undefined;
@@ -66,6 +67,20 @@ export async function suppressExitLockForPermissionDialog(durationMs = 15_000): 
   if (Platform.OS !== 'android' || !nativeExitLock?.suppressExitLockTemporarily) return;
   try {
     await nativeExitLock.suppressExitLockTemporarily(durationMs);
+  } catch {
+    // Non-fatal fallback
+  }
+}
+
+/**
+ * Version 11 Fix 3: Keeps Android WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON active
+ * throughout AI Camera Gate scanning and transition into the Active Focus Timer so the
+ * screen never abruptly turns off or locks right after object verification.
+ */
+export async function setNativeKeepScreenOn(keepAwake: boolean): Promise<void> {
+  if (Platform.OS !== 'android' || !nativeExitLock?.setKeepScreenOn) return;
+  try {
+    await nativeExitLock.setKeepScreenOn(keepAwake);
   } catch {
     // Non-fatal fallback
   }
